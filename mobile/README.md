@@ -1,55 +1,94 @@
-# FinData — React Native Android App
+# FinData Mobile App — Expo React Native
 
-5-tab mobile app for NSE pre-market and intraday stock ideas.
-Connects to the live backend at https://findata-6f355f.kolossusai.cloud
+5-tab intraday ideas app for NSE (Indian markets). Connects to the live backend at
+`https://findata-6f355f.kolossusai.cloud/api/`.
+
+**Internal / Paper mode only. Not investment advice.**
+
+---
 
 ## Prerequisites
 
-| Tool | Version | Install |
-|------|---------|---------|
-| Node.js | ≥ 18 | https://nodejs.org |
-| JDK | 17 | Android Studio bundles it |
-| Android Studio | Hedgehog+ | https://developer.android.com/studio |
-| Android SDK | API 34 | Via Android Studio SDK Manager |
-| React Native CLI | latest | `npm install -g react-native-cli` |
+- Node.js ≥ 18
+- Expo CLI: `npm install -g expo-cli`
+- EAS CLI: `npm install -g eas-cli`
+- An Expo account: `eas login`
 
 ---
 
-## Quick start — Debug APK (fastest)
+## Install dependencies
 
 ```bash
-# 1. Clone the repo
-git clone https://github.com/KolossusAIDeveloper/kolossusai-distributortest-findata.git
-cd kolossusai-distributortest-findata/mobile
-
-# 2. Install JS dependencies
+cd mobile
 npm install
-
-# 3. Connect Android phone via USB (enable Developer Options + USB Debugging)
-#    OR start an Android emulator in Android Studio
-
-# 4. Run
-npx react-native run-android
 ```
-
-The debug APK installs automatically on the connected device/emulator.
 
 ---
 
-## Build a release APK in Android Studio
+## Run on a device / emulator (development)
 
-1. Open Android Studio → **Open** → select `mobile/android/`
-2. Wait for Gradle sync to finish (first time downloads ~500 MB)
-3. Menu: **Build → Generate Signed Bundle / APK**
-4. Choose **APK** → Next
-5. Create a new keystore (first time) or use an existing one
-6. Select **release** build variant → Finish
-7. APK saved to: `mobile/android/app/release/app-release.apk`
-
-Install on your phone:
 ```bash
-adb install mobile/android/app/release/app-release.apk
+# Start Expo dev server
+npx expo start
+
+# Then press:
+#   a  → Android emulator
+#   i  → iOS simulator
+#   s  → Expo Go on your phone (scan QR)
 ```
+
+---
+
+## Build APK with EAS (recommended — no Android Studio needed)
+
+### 1. Preview APK (debug-signed, install directly on Android)
+
+```bash
+eas build --platform android --profile preview
+```
+
+EAS will build in the cloud and email you a download link. Install the `.apk` on your
+phone by opening the link in Chrome on Android and tapping Install.
+Enable "Install from unknown sources" in Android Settings → Security if prompted.
+
+### 2. Development build (includes dev menu)
+
+```bash
+eas build --platform android --profile development
+```
+
+### 3. Production AAB (for Play Store)
+
+```bash
+eas build --platform android --profile production
+```
+
+---
+
+## Build APK locally with Android Studio
+
+If you prefer a local build (no Expo account needed):
+
+```bash
+cd mobile/android
+./gradlew assembleDebug
+# APK → mobile/android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+Or open `mobile/android/` in Android Studio → Build → Build APK(s).
+
+---
+
+## Live API endpoints
+
+| Endpoint | Used by |
+|---|---|
+| `GET /api/home/snapshot` | Home tab |
+| `GET /api/tips/today` | Tips tab + Tracker tab |
+| `GET /api/market/snapshot` | Market tab |
+
+All screens fall back to cached data (AsyncStorage) if the API is unreachable, then
+to built-in mock data if no cache exists. A `data_status` badge shows `fresh / delayed / stale`.
 
 ---
 
@@ -57,53 +96,26 @@ adb install mobile/android/app/release/app-release.apk
 
 ```
 mobile/
-├── App.tsx                 # Root — NavigationContainer + 5 bottom tabs
-├── index.js                # AppRegistry entry point
-├── package.json            # Dependencies
-├── babel.config.js
-├── app.json                # App name
-├── src/
-│   └── screens/
-│       ├── HomeScreen.tsx      # Tab 1: Morning Brief, indices, mood meter
-│       ├── TipsScreen.tsx      # Tab 2: Tip cards, Avoid Today, position calc
-│       ├── MarketScreen.tsx    # Tab 3: Sector heatmap, US/global, FII/DII
-│       ├── TrackerScreen.tsx   # Tab 4: Live status, scorecard
-│       └── ProfileScreen.tsx   # Tab 5: Alerts, learning corner, disclaimers
-└── android/
-    ├── build.gradle            # Root Gradle (minSdk 24, targetSdk 34)
-    ├── settings.gradle
-    ├── gradle.properties
-    └── app/
-        ├── build.gradle        # App module Gradle
-        ├── proguard-rules.pro
-        └── src/main/
-            ├── AndroidManifest.xml     # INTERNET permission
-            ├── java/com/findata/
-            │   ├── MainActivity.kt
-            │   └── MainApplication.kt
-            └── res/values/
-                ├── strings.xml
-                └── styles.xml
+  app/
+    _layout.tsx          Root tab navigator
+    (tabs)/
+      index.tsx          Tab 1 — Home (morning brief, mood, indices)
+      tips.tsx           Tab 2 — Tips (locked cards, Avoid Today, calc)
+      market.tsx         Tab 3 — Market (heatmap, FII/DII, US/Asia)
+      tracker.tsx        Tab 4 — Tracker (status cards, scorecard)
+      profile.tsx        Tab 5 — Profile (alerts, risk calc, disclaimers)
+  lib/
+    api.ts               Live API client + AsyncStorage cache + mock fallbacks
+    mockData.ts          Type definitions + colour constants
+  app.json               Expo config (package: com.findata.app)
+  eas.json               EAS build profiles (preview = APK, production = AAB)
 ```
-
----
-
-## API endpoints used
-
-| Tab | Endpoint | Fallback |
-|-----|----------|---------|
-| Home | `GET /api/home/snapshot` | Mock data |
-| Tips | `GET /api/tips/today` | Mock tips |
-| Market | `GET /api/market/snapshot` | Mock data |
-| Tracker | `GET /api/tracker/today` | Mock scorecard |
-
-All endpoints time out after 8–10 seconds. The app always shows the last known data on network failure — it never shows a blank screen.
 
 ---
 
 ## Compliance
 
-- **Paper / Internal mode** banner on every screen
-- **"Intraday trading carries a high risk of loss"** on every tip card
+- Every screen: **Paper / Internal mode — Not investment advice**
+- Tips tab: **Intraday trading carries a high risk of loss**
+- Scorecard shows all tips including losses
 - No order placement, funds, or portfolio features
-- SEBI RA registration required before public distribution
