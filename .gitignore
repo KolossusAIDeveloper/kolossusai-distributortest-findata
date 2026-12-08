@@ -13,6 +13,9 @@ dist/
 build/
 # Keep data/state/logs out of version control (generated at runtime)
 data/
+# But track the source code package findata/data/
+!findata/data/
+!findata/data/**
 state/
 logs/
 *.lock
