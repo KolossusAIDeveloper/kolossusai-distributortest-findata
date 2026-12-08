@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from .base_feed import BaseFeed, FeedResult
+from .alpha_vantage import AlphaVantageAdapter, AV_US_SYMBOLS
 
 # Symbols to fetch
 US_INDICES = {
@@ -61,59 +62,84 @@ ALL_SYMBOLS = {**US_INDICES, **SECTOR_ETFS, **COMMODITIES, **ADRS}
 
 class USMarketsFeed(BaseFeed):
     """
-    Fetches US market close data via yfinance.
+    Fetches US market close data via yfinance with Alpha Vantage fallback.
     Designed to run ~2:30 AM IST (after US close).
+
+    Fallback strategy:
+      1. yfinance primary — fast, no rate limit for personal use
+      2. Alpha Vantage per-symbol — fills gaps for symbols yfinance misses
+      3. Alpha Vantage full — if yfinance import fails or returns <25% symbols
     """
 
     FEED_NAME = "us_markets"
     CACHE_TTL_SECONDS = 4 * 3600   # 4 hours — US data valid until next close
 
-    def _fetch_live(self, as_of: date) -> FeedResult:
-        try:
-            import yfinance as yf
-        except ImportError:
-            return FeedResult(
-                feed_name=self.FEED_NAME,
-                success=False,
-                error="yfinance not installed",
-                source="none",
-            )
+    def __init__(self, cache_dir: Path):
+        super().__init__(cache_dir)
+        self._av = AlphaVantageAdapter(cache_dir=Path(cache_dir) / "alpha_vantage")
 
+    def _fetch_live(self, as_of: date) -> FeedResult:
         results: Dict = {}
         errors: Dict = {}
+        yf_failed = False
 
-        for key, ticker in ALL_SYMBOLS.items():
-            try:
-                t = yf.Ticker(ticker)
-                # Get last 2 trading days to compute change
-                hist = t.history(period="2d", auto_adjust=True)
-                if hist.empty:
-                    errors[key] = "No data"
-                    continue
-                latest = hist.iloc[-1]
-                prev = hist.iloc[-2] if len(hist) >= 2 else hist.iloc[-1]
-                close = float(latest["Close"])
-                prev_close = float(prev["Close"])
-                chg_pct = ((close - prev_close) / prev_close * 100) if prev_close else 0.0
-                results[key] = {
-                    "ticker": ticker,
-                    "close": round(close, 4),
-                    "prev_close": round(prev_close, 4),
-                    "change_pct": round(chg_pct, 4),
-                    "volume": int(latest.get("Volume", 0) or 0),
-                    "date": hist.index[-1].strftime("%Y-%m-%d"),
-                }
-            except Exception as exc:
-                errors[key] = str(exc)
+        # ── Primary: yfinance ──────────────────────────────────────────────
+        try:
+            import yfinance as yf
+            for key, ticker in ALL_SYMBOLS.items():
+                try:
+                    t = yf.Ticker(ticker)
+                    hist = t.history(period="2d", auto_adjust=True)
+                    if hist.empty:
+                        errors[key] = "No data from yfinance"
+                        continue
+                    latest = hist.iloc[-1]
+                    prev = hist.iloc[-2] if len(hist) >= 2 else hist.iloc[-1]
+                    close = float(latest["Close"])
+                    prev_close = float(prev["Close"])
+                    chg_pct = ((close - prev_close) / prev_close * 100) if prev_close else 0.0
+                    results[key] = {
+                        "ticker": ticker,
+                        "close": round(close, 4),
+                        "prev_close": round(prev_close, 4),
+                        "change_pct": round(chg_pct, 4),
+                        "volume": int(latest.get("Volume", 0) or 0),
+                        "date": hist.index[-1].strftime("%Y-%m-%d"),
+                        "source": "yfinance",
+                    }
+                except Exception as exc:
+                    errors[key] = str(exc)
+        except ImportError:
+            yf_failed = True
+            errors["_yfinance"] = "yfinance not installed — using Alpha Vantage"
 
-        success = len(results) > len(ALL_SYMBOLS) // 2  # pass if >50% fetched
+        # ── Fallback: Alpha Vantage per-symbol (or full if yfinance failed) ─
+        if self._av.is_configured:
+            symbols_to_fill = (
+                list(AV_US_SYMBOLS.keys())
+                if yf_failed or len(results) < len(ALL_SYMBOLS) // 4
+                else [k for k in errors if k in AV_US_SYMBOLS]
+            )
+            if symbols_to_fill:
+                av_result = self._av.get_us_quotes(as_of=as_of)
+                av_quotes = av_result.get("quotes", {})
+                for key in symbols_to_fill:
+                    if key in av_quotes and key not in results:
+                        results[key] = av_quotes[key]
+                        errors.pop(key, None)
+
+        success = len(results) > len(ALL_SYMBOLS) // 2
+
+        # Determine dominant source label
+        sources = {v.get("source", "unknown") for v in results.values()}
+        source_label = "+".join(sorted(sources)) if sources else "none"
 
         return FeedResult(
             feed_name=self.FEED_NAME,
             success=success,
             data={"quotes": results, "errors": errors,
                   "fetch_count": len(results), "error_count": len(errors)},
-            source="yfinance",
+            source=source_label,
             error=f"{len(errors)} symbols failed" if errors else None,
         )
 

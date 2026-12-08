@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from .base_feed import BaseFeed, FeedResult
+from .alpha_vantage import AlphaVantageAdapter, AV_FOREX_SYMBOLS
 
 ASIA_INDICES = {
     "NIKKEI":    "^N225",
@@ -45,57 +46,80 @@ INDIA_INDICES = {
 
 class AsiaMarketsFeed(BaseFeed):
     """
-    Fetches Asia/forex pre-market data via yfinance.
+    Fetches Asia/forex pre-market data via yfinance with Alpha Vantage forex fallback.
+
+    Fallback strategy for FOREX symbols (USDINR, EURUSD, USDJPY):
+      yfinance primary → Alpha Vantage FX_DAILY fallback.
+    Asian indices (Nikkei, HSI, etc.) are not on AV free tier; yfinance only.
     """
 
     FEED_NAME = "asia_markets"
     CACHE_TTL_SECONDS = 900          # 15 min — pre-market data changes frequently
 
-    def _fetch_live(self, as_of: date) -> FeedResult:
-        try:
-            import yfinance as yf
-        except ImportError:
-            return FeedResult(
-                feed_name=self.FEED_NAME,
-                success=False,
-                error="yfinance not installed",
-                source="none",
-            )
+    def __init__(self, cache_dir: Path):
+        super().__init__(cache_dir)
+        self._av = AlphaVantageAdapter(cache_dir=Path(cache_dir) / "alpha_vantage")
 
+    def _fetch_live(self, as_of: date) -> FeedResult:
         all_symbols = {**ASIA_INDICES, **FOREX, **INDIA_INDICES}
         results: Dict = {}
         errors: Dict = {}
 
-        for key, ticker in all_symbols.items():
-            try:
-                t = yf.Ticker(ticker)
-                hist = t.history(period="2d", auto_adjust=True)
-                if hist.empty:
-                    errors[key] = "No data"
-                    continue
-                latest = hist.iloc[-1]
-                prev = hist.iloc[-2] if len(hist) >= 2 else hist.iloc[-1]
-                close = float(latest["Close"])
-                prev_close = float(prev["Close"])
-                chg_pct = ((close - prev_close) / prev_close * 100) if prev_close else 0.0
-                results[key] = {
-                    "ticker": ticker,
-                    "close": round(close, 4),
-                    "prev_close": round(prev_close, 4),
-                    "change_pct": round(chg_pct, 4),
-                    "date": hist.index[-1].strftime("%Y-%m-%d"),
-                }
-            except Exception as exc:
-                errors[key] = str(exc)
+        # ── Primary: yfinance ──────────────────────────────────────────────
+        try:
+            import yfinance as yf
+            for key, ticker in all_symbols.items():
+                try:
+                    t = yf.Ticker(ticker)
+                    hist = t.history(period="2d", auto_adjust=True)
+                    if hist.empty:
+                        errors[key] = "No data"
+                        continue
+                    latest = hist.iloc[-1]
+                    prev = hist.iloc[-2] if len(hist) >= 2 else hist.iloc[-1]
+                    close = float(latest["Close"])
+                    prev_close = float(prev["Close"])
+                    chg_pct = ((close - prev_close) / prev_close * 100) if prev_close else 0.0
+                    results[key] = {
+                        "ticker": ticker,
+                        "close": round(close, 4),
+                        "prev_close": round(prev_close, 4),
+                        "change_pct": round(chg_pct, 4),
+                        "date": hist.index[-1].strftime("%Y-%m-%d"),
+                        "source": "yfinance",
+                    }
+                except Exception as exc:
+                    errors[key] = str(exc)
+        except ImportError:
+            errors["_yfinance"] = "yfinance not installed"
+
+        # ── Fallback: Alpha Vantage forex for missing FOREX symbols ─────────
+        if self._av.is_configured:
+            missing_forex = [k for k in FOREX if k not in results]
+            if missing_forex:
+                av_fx = self._av.get_forex_quotes(as_of=as_of)
+                av_quotes = av_fx.get("quotes", {})
+                for key in missing_forex:
+                    if key in av_quotes:
+                        results[key] = av_quotes[key]
+                        errors.pop(key, None)
 
         # Mark Gift Nifty availability
-        gift_nifty_available = "SGX_NIFTY" in results
+        gift_nifty_available = (
+            "SGX_NIFTY" in results and results["SGX_NIFTY"].get("close") is not None
+        )
         if not gift_nifty_available:
-            results["SGX_NIFTY"] = {"ticker": "^NSEI", "close": None, "prev_close": None,
-                                     "change_pct": None, "date": as_of.isoformat(),
-                                     "note": "Gift Nifty unavailable — no reliable free source; labeled delayed"}
+            results["SGX_NIFTY"] = {
+                "ticker": "^NSEI", "close": None, "prev_close": None,
+                "change_pct": None, "date": as_of.isoformat(),
+                "note": "Gift Nifty unavailable — no reliable free source; labeled delayed",
+                "source": "none",
+            }
 
         success = len(results) > len(all_symbols) // 2
+
+        sources = {v.get("source", "unknown") for v in results.values() if v.get("source") not in (None, "none")}
+        source_label = "+".join(sorted(sources)) if sources else "none"
 
         return FeedResult(
             feed_name=self.FEED_NAME,
@@ -107,7 +131,7 @@ class AsiaMarketsFeed(BaseFeed):
                 "fetch_count": len(results),
                 "error_count": len(errors),
             },
-            source="yfinance",
+            source=source_label,
             error=f"{len(errors)} symbols failed" if errors else None,
         )
 
