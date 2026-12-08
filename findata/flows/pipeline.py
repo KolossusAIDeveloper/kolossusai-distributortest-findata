@@ -213,7 +213,35 @@ def fetch_and_tag_announcements(trade_date: date, force_refetch: bool = False) -
     }
 
 
-@flow(name="morning_run", description="8:10 AM IST: Asia feeds + announcements + full circuit breaker")
+@task(retries=2, retry_delay_seconds=[30, 90], name="run_quality_gate_task")
+def run_quality_gate_task(candidates: list, trade_date: date) -> dict:
+    """Phase 4: Company Quality Gate — hard vetoes, soft penalties, quality score 0-100."""
+    from findata.quality.quality_gate import run_quality_gate
+    state_path = DATA_DIR / "state" / f"{trade_date}.json"
+    ann_dir = DATA_DIR / "announcements"
+    results = run_quality_gate(
+        candidates=candidates,
+        data_dir=str(DATA_DIR),
+        state_path=str(state_path),
+        today=trade_date,
+        announcements_cache_dir=str(ann_dir),
+    )
+    passed = [r["symbol"] for r in results if r["quality_status"] == "Pass"]
+    caution = [r["symbol"] for r in results if r["quality_status"] == "Caution"]
+    blocked = [r["symbol"] for r in results if r["quality_status"] == "Block"]
+    logger.info(
+        f"Quality gate: {len(passed)} Pass, {len(caution)} Caution, {len(blocked)} Block"
+    )
+    return {
+        "total": len(results),
+        "passed": len(passed),
+        "caution": len(caution),
+        "blocked": len(blocked),
+        "results": results,
+    }
+
+
+@flow(name="morning_run", description="8:10 AM IST: Asia feeds + announcements + quality gate + full circuit breaker")
 def morning_run(trade_date: Optional[date] = None, use_mock: bool = True):
     """
     Scheduled: every weekday at ~8:10 AM IST (02:40 UTC).
@@ -229,8 +257,20 @@ def morning_run(trade_date: Optional[date] = None, use_mock: bool = True):
     ann_result = fetch_and_tag_announcements(td)
     cb_result = run_circuit_breaker(td, use_mock=use_mock)
 
+    # Phase 4: Quality Gate — run on candidate symbols from scoring engine
+    # In live mode these come from the Phase 3 composite scorer;
+    # for now use a representative Nifty 50 sample as candidates.
+    from findata.adapters.mock_adapter import MOCK_SYMBOLS
+    candidate_symbols = list(MOCK_SYMBOLS[:20])
+    qg_result = run_quality_gate_task(candidates=candidate_symbols, trade_date=td)
+
     logger.info(f"=== morning_run COMPLETE for {td} — gate: {cb_result['decision']} ===")
-    return {"asia": asia_result, "announcements": ann_result, "circuit_breaker": cb_result}
+    return {
+        "asia": asia_result,
+        "announcements": ann_result,
+        "circuit_breaker": cb_result,
+        "quality_gate": qg_result,
+    }
 
 
 # ── Utility to run as a live NSE adapter in future ──────────────────────────
