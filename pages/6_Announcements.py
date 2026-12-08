@@ -90,30 +90,28 @@ else:
         error_msg = str(exc)
         st.warning(f"Could not load cache: {exc}")
 
-if error_msg:
-    st.stop()
-
-if result is None:
+if error_msg or result is None:
     st.stop()
 
 # ---------------------------------------------------------------------------
-# Summary row
+# Summary row  (result is guaranteed non-None past this point)
 # ---------------------------------------------------------------------------
+result = result or {}
 stale_badge = " ⚠️ STALE DATA" if result.get("stale_data") else ""
-st.markdown(f"### Results for {result['date']}{stale_badge}")
+st.markdown(f"### Results for {result.get('date', 'today')}{stale_badge}")
 
 col1, col2, col3, col4 = st.columns(4)
-col1.metric("Fetched", result["total_fetched"])
-col2.metric("Tagged", result["total_tagged"])
-col3.metric("Vetoed symbols", len(result["vetoed_symbols"]))
+col1.metric("Fetched", result.get("total_fetched", 0))
+col2.metric("Tagged", result.get("total_tagged", 0))
+col3.metric("Vetoed symbols", len(result.get("vetoed_symbols", [])))
 col4.metric(
     "Data status",
     "⚠️ Stale" if result.get("stale_data") else "✅ Fresh",
 )
 
-if result["vetoed_symbols"]:
+if result.get("vetoed_symbols"):
     st.error(
-        f"**Vetoed — BLOCKED from watchlist:** {', '.join(result['vetoed_symbols'])}  \n"
+        f"**Vetoed — BLOCKED from watchlist:** {', '.join(result.get('vetoed_symbols', []))}  \n"
         "These symbols have hard-veto flags (SEBI action, fraud, auditor exit, default, etc.) "
         "and are automatically excluded from today's tip candidates."
     )

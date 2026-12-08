@@ -22,7 +22,7 @@ st.header("Service Status")
 base_url = os.environ.get("NSE_BSE_API_URL", "http://localhost:3100")
 st.code(f"NSE_BSE_API_URL = {base_url}", language="bash")
 
-from findata.feeds.nse_bse_api import NseBseApiAdapter
+from findata.feeds.nse_bse_api import NseBseApiAdapter, NSE_TO_BSE_SCRIPCODE
 adapter = NseBseApiAdapter()
 available = adapter.is_available()
 
@@ -122,7 +122,7 @@ with tabs[3]:
 
 with tabs[4]:
     st.subheader("BSE Quote (by NSE symbol)")
-    sym4 = st.selectbox("Symbol", list(adapter.NSE_TO_BSE_SCRIPCODE.keys())[:10], key="bse_sym")  # type: ignore[attr-defined]
+    sym4 = st.selectbox("Symbol", list(NSE_TO_BSE_SCRIPCODE.keys())[:10], key="bse_sym")
     if st.button("Fetch BSE Quote", disabled=not available):
         with st.spinner("Fetching…"):
             result = adapter.get_bse_quote_by_symbol(sym4)
