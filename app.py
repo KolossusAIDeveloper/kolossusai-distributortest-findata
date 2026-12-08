@@ -1061,3 +1061,197 @@ python -m findata.flows.pipeline --flow morning_run    --date 2026-12-08 --live
         st.success("Flow completed.")
         st.json(result if isinstance(result, dict) else {"result": str(result)})
 
+# ════════════════════════════════════════════════════════════════════════════════
+# PHASE 2A — Technical & Derivatives Scoring
+# ════════════════════════════════════════════════════════════════════════════════
+
+st.markdown("---")
+st.markdown("## 🔬 Phase 2A — Technical & Derivatives Scoring Engine")
+st.caption("Weights: Technicals 30% · Derivatives 25% · News/Events 25% (Phase 3) · US/Global 20% (Phase 3)")
+
+from findata.adapters.mock_adapter import MockAdapter as _MA2A, MOCK_SYMBOLS as _SYMS2A
+from findata.scoring import score_stock
+from findata.scoring.technical import classic_pivots, camarilla_pivots
+
+# ── Controls ─────────────────────────────────────────────────────────────────
+col_sym, col_days, col_btn = st.columns([2, 2, 1])
+with col_sym:
+    selected_sym_2a = st.selectbox("Symbol", _SYMS2A, key="sym_2a")
+with col_days:
+    history_days_2a = st.slider("History days", 20, 90, 60, key="hist_2a",
+                                 help="Days of mock bhavcopy history to generate")
+with col_btn:
+    st.markdown("<div style='margin-top:28px'>", unsafe_allow_html=True)
+    run_2a = st.button("▶ Score", key="run_2a_btn", type="primary")
+    st.markdown("</div>", unsafe_allow_html=True)
+
+if run_2a:
+    adapter_2a = _MA2A()
+    base_date_2a = date.today() - timedelta(days=history_days_2a)
+
+    with st.spinner(f"Generating {history_days_2a} days of mock data for {selected_sym_2a}…"):
+        frames_2a = []
+        for i in range(history_days_2a + 1):
+            d = base_date_2a + timedelta(days=i)
+            df_day, _ = adapter_2a.fetch_bhavcopy(d)
+            frames_2a.append(df_day)
+        bhavcopy_hist = pd.concat(frames_2a, ignore_index=True)
+
+        trade_date_2a = base_date_2a + timedelta(days=history_days_2a)
+        fo_df_2a, _ = adapter_2a.fetch_fo_bhavcopy(trade_date_2a)
+        ban_df_2a, _ = adapter_2a.fetch_ban_list(trade_date_2a)
+        poi_df_2a, _ = adapter_2a.fetch_participant_oi(trade_date_2a)
+        ban_list_2a = ban_df_2a["SYMBOL"].tolist() if not ban_df_2a.empty else []
+
+    data_2a = {
+        "bhavcopy_history": bhavcopy_hist,
+        "fo_bhavcopy": fo_df_2a,
+        "ban_list": ban_list_2a,
+        "participant_oi": poi_df_2a,
+    }
+    result_2a = score_stock(selected_sym_2a, data_2a)
+
+    # ── Summary metrics ───────────────────────────────────────────────────────
+    if selected_sym_2a in ban_list_2a:
+        st.error(f"⛔ {selected_sym_2a} is on the F&O BAN LIST — excluded from all tips today.")
+    else:
+        composite = result_2a.get("composite")
+        tech_score = result_2a.get("technicals")
+        deriv_score = result_2a.get("derivatives")
+
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Composite Score", f"{composite:+.3f}" if composite is not None else "N/A",
+                  help="Weighted average of available modules")
+        c2.metric("Technicals (30%)", f"{tech_score:+.3f}" if tech_score is not None else "N/A")
+        c3.metric("Derivatives (25%)", f"{deriv_score:+.3f}" if deriv_score is not None else "N/A")
+
+        if composite is not None:
+            if composite >= 0.3:
+                st.success(f"✅ **BULLISH** — composite {composite:+.3f} (above +0.30 threshold)")
+            elif composite <= -0.3:
+                st.warning(f"⚠️ **AVOID TODAY** — composite {composite:+.3f} (below −0.30)")
+            else:
+                st.info(f"ℹ️ **NEUTRAL / WATCHLIST** — composite {composite:+.3f}")
+
+    p2a_tab1, p2a_tab2, p2a_tab3 = st.tabs([
+        "📐 Pivot Levels & Technicals",
+        "📊 Derivatives & OI",
+        "🔍 Raw Score Detail",
+    ])
+
+    # ── Tab 1: Pivot Levels & Technicals ────────────────────────────────────
+    with p2a_tab1:
+        tech_detail = result_2a["details"].get("technicals", {})
+
+        if "error" in tech_detail:
+            st.error(f"Technical module error: {tech_detail['error']}")
+        else:
+            st.markdown("#### Classic Pivot Levels (previous session H/L/C)")
+            pivot_rows = {
+                "Level": ["R2 (Strong Resistance)", "R1 (Resistance)", "Pivot (P)", "S1 (Support)", "S2 (Strong Support)"],
+                "Classic (₹)": [
+                    tech_detail.get("pivot_R2", "—"),
+                    tech_detail.get("pivot_R1", "—"),
+                    tech_detail.get("pivot_P", "—"),
+                    tech_detail.get("pivot_S1", "—"),
+                    tech_detail.get("pivot_S2", "—"),
+                ],
+            }
+            st.dataframe(pd.DataFrame(pivot_rows), use_container_width=True, hide_index=True)
+
+            st.markdown("#### Camarilla Levels (intraday S/R)")
+            cam_rows = {
+                "Level": ["H4 (Break-out resistance)", "H3 (Key resistance)", "L3 (Key support)", "L4 (Break-down support)"],
+                "Camarilla (₹)": [
+                    tech_detail.get("cam_H4", "—"),
+                    tech_detail.get("cam_H3", "—"),
+                    tech_detail.get("cam_L3", "—"),
+                    tech_detail.get("cam_L4", "—"),
+                ],
+            }
+            st.dataframe(pd.DataFrame(cam_rows), use_container_width=True, hide_index=True)
+
+            st.markdown("#### Technical Signals")
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("ATR (14-day)", f"₹{tech_detail.get('atr_14', '—')}")
+            vol_ratio = tech_detail.get("volume_ratio")
+            m2.metric("Volume Ratio", f"{vol_ratio:.2f}x" if vol_ratio else "—",
+                      delta="Above avg" if vol_ratio and vol_ratio > 1.1
+                      else ("Below avg" if vol_ratio and vol_ratio < 0.9 else None))
+            del_ratio = tech_detail.get("delivery_ratio")
+            m3.metric("Delivery Ratio", f"{del_ratio:.2f}x" if del_ratio else "—")
+            close_pos = tech_detail.get("close_position_pct")
+            m4.metric("Close in Range", f"{close_pos:.0f}%" if close_pos is not None else "—",
+                      help="0% = closed at day low, 100% = closed at day high")
+
+            trend = tech_detail.get("trend_direction", "unknown")
+            sma50 = tech_detail.get("sma_50")
+            trend_icon = {"uptrend": "🟢", "downtrend": "🔴", "neutral": "🟡"}.get(trend, "⚪")
+            st.markdown(
+                f"**Higher-timeframe trend (50-day SMA):** {trend_icon} `{trend.upper()}`"
+                + (f"  —  SMA50 = ₹{sma50}" if sma50 else "  —  (need 50+ days for SMA50)")
+            )
+            if tech_detail.get("trend_veto"):
+                st.warning("⚠️ Trend veto applied: price >2% below SMA50. Score capped at −0.30.")
+
+    # ── Tab 2: Derivatives & OI ───────────────────────────────────────────────
+    with p2a_tab2:
+        deriv_detail = result_2a["details"].get("derivatives", {})
+
+        if deriv_detail.get("banned"):
+            st.error("⛔ Stock is on F&O ban list — derivatives module returned None.")
+        elif "error" in deriv_detail:
+            st.error(f"Derivatives module error: {deriv_detail['error']}")
+        else:
+            st.markdown("#### OI Buildup / Unwinding Signal")
+            oi_signal = deriv_detail.get("oi_signal", "—")
+            signal_icon = {
+                "Long Buildup": "🟢",
+                "Short Covering": "🔵",
+                "Flat / No Signal": "⚪",
+                "Long Unwinding": "🟠",
+                "Short Buildup": "🔴",
+            }.get(oi_signal, "⚪")
+            st.markdown(f"### {signal_icon} {oi_signal}")
+
+            oi_c1, oi_c2, oi_c3 = st.columns(3)
+            oi_c1.metric("Open Interest", f"{deriv_detail.get('total_oi', 0):,.0f}")
+            oi_c2.metric("OI Change", f"{deriv_detail.get('oi_change', 0):+,.0f}")
+            oi_c3.metric("OI Chg %", f"{deriv_detail.get('oi_chg_pct', 0):+.2f}%")
+
+            price_chg = deriv_detail.get("price_chg_pct")
+            if price_chg is not None:
+                st.metric("Price Change %", f"{price_chg:+.2f}%")
+
+            st.markdown("#### FII Futures Positioning (Index Level)")
+            pcr_signal = deriv_detail.get("pcr_signal", "—")
+            pcr_val = deriv_detail.get("pcr_proxy")
+            fii_long = deriv_detail.get("fii_long_oi")
+            fii_short = deriv_detail.get("fii_short_oi")
+            fii_net = deriv_detail.get("fii_net_oi")
+            fii_direction = deriv_detail.get("market_direction", "—")
+
+            fi_c1, fi_c2, fi_c3, fi_c4 = st.columns(4)
+            fi_c1.metric("PCR (proxy)", f"{pcr_val:.3f}" if pcr_val else "—")
+            fi_c2.metric("PCR Signal", pcr_signal)
+            fi_c3.metric("FII Net OI", f"{fii_net:+,.0f}" if fii_net is not None else "—")
+            fi_c4.metric("FII Direction", fii_direction)
+
+            if fii_long and fii_short:
+                st.markdown(f"FII Long OI: `{fii_long:,.0f}` · FII Short OI: `{fii_short:,.0f}`")
+
+    # ── Tab 3: Raw score detail ───────────────────────────────────────────────
+    with p2a_tab3:
+        st.markdown("#### Full Score Result (audit-ready)")
+        st.json({k: v for k, v in result_2a.items() if k != "details"})
+        st.markdown("**Technical detail:**")
+        st.json(result_2a["details"].get("technicals", {}))
+        st.markdown("**Derivatives detail:**")
+        st.json(result_2a["details"].get("derivatives", {}))
+
+else:
+    st.info("Select a symbol and click **▶ Score** to run the Phase 2A scoring engine.")
+
+st.markdown("---")
+st.caption("⚠️ Paper / Internal mode. Not investment advice. Intraday trading carries a high risk of loss.")
+
