@@ -1,8 +1,8 @@
 """
 Phase 2B — Backtest page.
 
-Runs the event-driven intraday backtest engine using mock candle data
-(no live feed required). Shows pivot-based levels, trade-by-trade results,
+Runs the event-driven intraday backtest engine using either mock or real
+Yahoo Finance candle data. Shows pivot-based levels, trade-by-trade results,
 walk-forward summary, and cost breakdown.
 """
 
@@ -32,7 +32,7 @@ st.info(
     "Intraday trading carries a high risk of loss."
 )
 
-from findata.data.candle_loader import MockCandleAdapter, CandleLoader
+from findata.data.candle_loader import MockCandleAdapter, YFinanceCandleAdapter, CandleLoader
 from findata.adapters.mock_adapter import MOCK_SYMBOLS
 from findata.backtest.costs import CostConfig
 from findata.backtest.engine import BacktestEngine, TipLevels
@@ -40,12 +40,49 @@ from findata.backtest.iep_proxy import get_iep_proxy, compute_levels_from_iep
 from findata.backtest.walk_forward import WalkForwardHarness
 from findata.backtest.report import generate_report
 
+NSE_SYMBOLS = [
+    "RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK",
+    "SBIN", "BHARTIARTL", "ITC", "HINDUNILVR", "KOTAKBANK",
+    "AXISBANK", "LT", "BAJFINANCE", "WIPRO", "MARUTI",
+    "SUNPHARMA", "TITAN", "ULTRACEMCO", "NESTLEIND", "POWERGRID",
+]
+
+# ── Adapter selector ──────────────────────────────────────────────────────────
+st.markdown("### Data Source")
+adapter_col1, adapter_col2 = st.columns([1, 3])
+with adapter_col1:
+    adapter_choice = st.radio(
+        "Candle adapter",
+        ["Mock (offline)", "YFinance (live NSE data)"],
+        index=0,
+        help="Mock uses synthetic data — no internet required. YFinance fetches real 5-min NSE candles from Yahoo Finance (personal/internal use only).",
+    )
+
+use_yfinance = adapter_choice == "YFinance (live NSE data)"
+
+with adapter_col2:
+    if use_yfinance:
+        st.success(
+            "**YFinance adapter selected.** Fetching real 5-min NSE candles via Yahoo Finance. "
+            "Free tier provides ~60 days of history. Symbols use `.NS` suffix internally (e.g. `RELIANCE.NS`). "
+            "Terms: personal/internal prototyping only — do not redistribute."
+        )
+        yf_cache_note = st.empty()
+    else:
+        st.info("**Mock adapter selected.** Generates deterministic synthetic candles — no internet required.")
+
 # ── Controls ──────────────────────────────────────────────────────────────────
 col1, col2, col3 = st.columns(3)
 with col1:
-    symbol = st.selectbox("Symbol", MOCK_SYMBOLS, index=0)
+    symbol_options = NSE_SYMBOLS if use_yfinance else MOCK_SYMBOLS
+    symbol = st.selectbox("Symbol", symbol_options, index=0)
 with col2:
-    history_days = st.slider("History days", 10, 60, 30, help="Days of mock candle history")
+    max_days = 55 if use_yfinance else 60  # YFinance free tier ~60 days; keep margin
+    history_days = st.slider(
+        "History days",
+        5, max_days, 20 if use_yfinance else 30,
+        help="YFinance free tier: up to ~60 days of 5-min history. Older dates may return empty."
+    )
 with col3:
     n_splits = st.slider("Walk-forward splits", 2, 6, 3)
 
@@ -72,13 +109,59 @@ if run_btn:
     )
     engine = BacktestEngine(cost_cfg=cost_cfg, capital=float(capital))
 
-    with st.spinner(f"Generating {history_days} days of mock candles for {symbol}…"):
+    # Date range: for YFinance use recent real trading days; for mock use fixed synthetic range
+    if use_yfinance:
+        from datetime import date as _date
+        # Use recent ~history_days calendar days ending today (YFinance free tier limit)
+        end_date = _date.today() - timedelta(days=1)
+        start_date = end_date - timedelta(days=history_days + 10)  # extra buffer for weekends/holidays
+        spinner_msg = f"Fetching {history_days} days of real NSE 5-min candles for {symbol} from Yahoo Finance…"
+        adapter = YFinanceCandleAdapter(retry_delay=1.5, max_retries=3)
+    else:
         end_date = date(2026, 10, 1) + timedelta(days=history_days - 1)
         start_date = date(2026, 10, 1)
+        spinner_msg = f"Generating {history_days} days of mock candles for {symbol}…"
+        adapter = MockCandleAdapter()
 
+    with st.spinner(spinner_msg):
         import tempfile, os
         tmp_dir = tempfile.mkdtemp()
-        loader = CandleLoader(adapter=MockCandleAdapter(), base_dir=os.path.join(tmp_dir, "candles"))
+        loader = CandleLoader(adapter=adapter, base_dir=os.path.join(tmp_dir, "candles"))
+
+        if use_yfinance:
+            # Pre-fetch the full range in one API call and split into per-day cache files
+            yf_note_placeholder = st.empty()
+            yf_note_placeholder.info(f"Fetching {symbol}.NS from Yahoo Finance ({start_date} → {end_date})…")
+            try:
+                full_df, meta = adapter.fetch_range(symbol, start_date, end_date)
+                if full_df is None or full_df.empty:
+                    st.error(
+                        f"Yahoo Finance returned no data for **{symbol}.NS** in the requested range. "
+                        f"Possible reasons: symbol not found on NSE, market holiday period, or free-tier limit reached. "
+                        f"Error: {meta.get('error', 'unknown')}"
+                    )
+                    st.stop()
+
+                # Cache per-day Parquet files so CandleLoader can serve them
+                for td, group in full_df.groupby("trade_date"):
+                    td_obj = date.fromisoformat(td)
+                    raw_path = loader._raw_path(symbol, td_obj)
+                    adj_path = loader._adj_path(symbol, td_obj)
+                    if not raw_path.exists():
+                        group_save = group.drop(columns=["trade_date"])
+                        group_save["trade_date"] = td
+                        group_save.to_parquet(raw_path, index=False, compression="snappy")
+                        adj_df = loader._apply_adjustment(group_save.copy(), symbol, td_obj)
+                        adj_df.to_parquet(adj_path, index=False, compression="snappy")
+
+                n_days_fetched = full_df["trade_date"].nunique()
+                yf_note_placeholder.success(
+                    f"✅ Fetched {len(full_df):,} bars across {n_days_fetched} trading days for **{symbol}.NS**. "
+                    f"Source: Yahoo Finance (personal/internal use only)."
+                )
+            except Exception as e:
+                st.error(f"YFinance fetch failed: {e}")
+                st.stop()
 
         harness = WalkForwardHarness(
             engine=engine,
@@ -87,6 +170,13 @@ if run_btn:
         )
         window_results = harness.run_symbol(symbol, start_date, end_date, atr_default=float(atr_default))
         report = harness.aggregate(window_results)
+
+    if use_yfinance:
+        st.caption(
+            f"📡 Data source: Yahoo Finance (`{symbol}.NS`) · "
+            f"Range: {start_date} → {end_date} · "
+            "Personal/internal prototyping only — do not redistribute."
+        )
 
     # ── Summary metrics ───────────────────────────────────────────────────────
     st.markdown("### Walk-Forward OOS Results")
@@ -215,7 +305,7 @@ else:
     st.info("Configure parameters above and click **▶ Run Backtest** to simulate.")
     st.markdown("""
 **What this engine does:**
-- Generates synthetic 5-min candles via the mock adapter (no live data needed)
+- Fetches 5-min NSE candles — real data via Yahoo Finance, or synthetic mock candles offline
 - Uses 9:15 AM open as the IEP proxy to compute entry/SL/T1/T2 levels
 - Replays each day bar-by-bar with the production trade rules:
   - Entry trigger from 9:30 AM with volume confirmation

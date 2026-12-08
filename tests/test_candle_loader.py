@@ -178,6 +178,58 @@ def test_adjustment_after_ex_date_not_applied():
     assert factor == 1.0
 
 
+# ── YFinanceCandleAdapter (offline unit tests — no network calls) ─────────────
+
+def test_yfinance_adapter_normalise_flat_columns():
+    """_normalise_columns handles flat column names (older yfinance)."""
+    raw = pd.DataFrame({"Open": [100.0], "High": [101.0], "Low": [99.0], "Close": [100.5], "Volume": [1000]})
+    raw.index = pd.to_datetime(["2026-10-01 03:45:00+00:00"])
+    result = YFinanceCandleAdapter._normalise_columns(raw, "RELIANCE")
+    assert "open" in result.columns
+    assert "close" in result.columns
+    assert "datetime" in result.columns
+
+
+def test_yfinance_adapter_normalise_drops_adj_close():
+    """adj_close must be dropped — never apply dividend adjustment."""
+    raw = pd.DataFrame({"Open": [100.0], "High": [101.0], "Low": [99.0], "Close": [100.5], "Adj Close": [98.0], "Volume": [1000]})
+    raw.index = pd.to_datetime(["2026-10-01 03:45:00+00:00"])
+    result = YFinanceCandleAdapter._normalise_columns(raw, "RELIANCE")
+    assert "adj_close" not in result.columns
+    assert "adj close" not in result.columns
+
+
+def test_yfinance_is_nse_bar_inside_session():
+    """Bar at 9:30 IST is inside the NSE session."""
+    row = {"datetime": "2026-10-01T04:00:00+00:00"}  # 9:30 IST
+    assert YFinanceCandleAdapter._is_nse_bar(row) is True
+
+
+def test_yfinance_is_nse_bar_outside_session():
+    """Bar at 3:30 UTC (9:00 IST) is before NSE open."""
+    row = {"datetime": "2026-10-01T03:30:00+00:00"}  # 9:00 IST — before session
+    assert YFinanceCandleAdapter._is_nse_bar(row) is False
+
+
+def test_yfinance_is_nse_bar_at_open():
+    """Bar at 9:15 IST (03:45 UTC) is the first bar — must be included."""
+    row = {"datetime": "2026-10-01T03:45:00+00:00"}
+    assert YFinanceCandleAdapter._is_nse_bar(row) is True
+
+
+def test_yfinance_is_nse_bar_at_close():
+    """Bar at 15:30 IST (10:00 UTC) is the last bar — must be included."""
+    row = {"datetime": "2026-10-01T10:00:00+00:00"}
+    assert YFinanceCandleAdapter._is_nse_bar(row) is True
+
+
+def test_yfinance_adapter_no_import_error():
+    """YFinanceCandleAdapter instantiation never raises even without yfinance installed."""
+    adapter = YFinanceCandleAdapter()
+    assert adapter.retry_delay == 2.0
+    assert adapter.max_retries == 3
+
+
 # ── IEP Proxy ─────────────────────────────────────────────────────────────────
 
 def test_iep_proxy_returns_float():

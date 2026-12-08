@@ -56,7 +56,14 @@ class YFinanceCandleAdapter(BaseCandleAdapter):
     - Rate-limit: add backoff between calls.
     - Terms: for personal/internal prototyping only. Replace with a licensed
       broker feed before any redistribution or public use.
+    - auto_adjust=False: never use Yahoo's dividend-adjusted prices (distorts
+      pivots and ATR). Split/bonus adjustments come from NSE corporate actions.
     """
+
+    NSE_OPEN_HOUR_UTC = 3   # 9:15 IST = 03:45 UTC
+    NSE_OPEN_MIN_UTC = 45
+    NSE_CLOSE_HOUR_UTC = 10  # 15:30 IST = 10:00 UTC
+    NSE_CLOSE_MIN_UTC = 0
 
     def __init__(self, retry_delay: float = 2.0, max_retries: int = 3):
         self.retry_delay = retry_delay
@@ -76,29 +83,25 @@ class YFinanceCandleAdapter(BaseCandleAdapter):
 
         for attempt in range(self.max_retries):
             try:
-                df = yf.download(
+                raw = yf.download(
                     ticker,
                     start=start.isoformat(),
                     end=end.isoformat(),
                     interval=interval,
                     progress=False,
-                    auto_adjust=False,  # never use Yahoo's dividend-adjusted prices
+                    auto_adjust=False,
                 )
-                if df is None or df.empty:
-                    return None, {"source": "yfinance", "stale": False, "error": "empty response"}
+                if raw is None or raw.empty:
+                    return None, {"source": "yfinance", "stale": False, "error": "empty response from Yahoo Finance — market may have been closed or symbol not found"}
 
-                # Flatten MultiIndex columns if present
-                if isinstance(df.columns, pd.MultiIndex):
-                    df.columns = [c[0].lower() for c in df.columns]
-                else:
-                    df.columns = [c.lower() for c in df.columns]
+                df = self._normalise_columns(raw, symbol)
+                df = self._filter_nse_session(df, trade_date)
 
-                df = df.rename(columns={"adj close": "adj_close"})
+                if df.empty:
+                    return None, {"source": "yfinance", "stale": False, "error": f"no NSE session bars after filtering for {trade_date}"}
+
                 df["symbol"] = symbol
                 df["trade_date"] = trade_date.isoformat()
-                df.index.name = "datetime"
-                df = df.reset_index()
-                df["datetime"] = df["datetime"].astype(str)
 
                 return df[["datetime", "open", "high", "low", "close", "volume", "symbol", "trade_date"]], \
                        {"source": "yfinance", "stale": False, "error": None}
@@ -109,6 +112,119 @@ class YFinanceCandleAdapter(BaseCandleAdapter):
                     time.sleep(self.retry_delay * (2 ** attempt))
 
         return None, {"source": "yfinance", "stale": True, "error": "max retries exceeded"}
+
+    def fetch_range(
+        self, symbol: str, start: date, end: date, interval: str = "5m"
+    ) -> Tuple[Optional[pd.DataFrame], Dict]:
+        """
+        Fetch multiple trading days in one API call (more efficient than
+        per-day calls). Returns a combined DataFrame with all NSE session bars.
+        yfinance free tier: max ~60 days of 5-min history.
+        """
+        try:
+            import yfinance as yf
+        except ImportError:
+            return None, {"source": "yfinance", "stale": True, "error": "yfinance not installed"}
+
+        ticker = f"{symbol}.NS"
+        fetch_end = end + timedelta(days=1)
+
+        for attempt in range(self.max_retries):
+            try:
+                raw = yf.download(
+                    ticker,
+                    start=start.isoformat(),
+                    end=fetch_end.isoformat(),
+                    interval=interval,
+                    progress=False,
+                    auto_adjust=False,
+                )
+                if raw is None or raw.empty:
+                    return None, {"source": "yfinance", "stale": False, "error": "empty response"}
+
+                df = self._normalise_columns(raw, symbol)
+
+                # Add trade_date per row from the datetime
+                df["trade_date"] = pd.to_datetime(df["datetime"]).dt.tz_localize(None).dt.normalize().dt.date.astype(str)
+                # Shift IST date: UTC bars before 03:45 belong to previous calendar day — fix by using IST
+                try:
+                    dt_ist = pd.to_datetime(df["datetime"]).dt.tz_convert("Asia/Kolkata")
+                    df["trade_date"] = dt_ist.dt.normalize().dt.strftime("%Y-%m-%d")
+                except Exception:
+                    pass
+
+                df["symbol"] = symbol
+
+                # Keep only bars within NSE session window
+                df = df[df.apply(self._is_nse_bar, axis=1)]
+
+                return df[["datetime", "open", "high", "low", "close", "volume", "symbol", "trade_date"]], \
+                       {"source": "yfinance", "stale": False, "error": None}
+
+            except Exception as e:
+                logger.warning(f"yfinance range attempt {attempt+1} failed for {ticker}: {e}")
+                if attempt < self.max_retries - 1:
+                    time.sleep(self.retry_delay * (2 ** attempt))
+
+        return None, {"source": "yfinance", "stale": True, "error": "max retries exceeded"}
+
+    # ── helpers ────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _normalise_columns(raw: pd.DataFrame, symbol: str) -> pd.DataFrame:
+        """Flatten MultiIndex columns (yfinance v0.2+) and lowercase names."""
+        if isinstance(raw.columns, pd.MultiIndex):
+            # MultiIndex: (Price, Ticker) — take Price level only
+            raw.columns = [c[0].lower().replace(" ", "_") for c in raw.columns]
+        else:
+            raw.columns = [c.lower().replace(" ", "_") for c in raw.columns]
+
+        # yfinance sometimes returns 'adj_close'; drop it (we never use dividend adjustment)
+        raw = raw.drop(columns=[c for c in raw.columns if "adj" in c], errors="ignore")
+
+        raw.index.name = "datetime"
+        raw = raw.reset_index()
+        raw["datetime"] = raw["datetime"].astype(str)
+        return raw
+
+    @staticmethod
+    def _filter_nse_session(df: pd.DataFrame, trade_date: date) -> pd.DataFrame:
+        """Keep only bars from the NSE regular session (9:15–15:30 IST)."""
+        try:
+            dt = pd.to_datetime(df["datetime"])
+            # Convert to IST if tz-aware
+            if dt.dt.tz is not None:
+                dt_ist = dt.dt.tz_convert("Asia/Kolkata")
+            else:
+                # Assume UTC, convert to IST
+                dt_ist = dt.dt.tz_localize("UTC").dt.tz_convert("Asia/Kolkata")
+
+            session_start = datetime(trade_date.year, trade_date.month, trade_date.day, 9, 15,
+                                     tzinfo=dt_ist.iloc[0].tzinfo if len(dt_ist) > 0 else None)
+            session_end = datetime(trade_date.year, trade_date.month, trade_date.day, 15, 30,
+                                   tzinfo=dt_ist.iloc[0].tzinfo if len(dt_ist) > 0 else None)
+
+            mask = (dt_ist >= session_start) & (dt_ist <= session_end)
+            df = df[mask].copy()
+            # Normalise datetime string to IST
+            df["datetime"] = dt_ist[mask].dt.strftime("%Y-%m-%dT%H:%M:%S+05:30")
+        except Exception as e:
+            logger.warning(f"NSE session filter failed: {e} — returning unfiltered bars")
+        return df.reset_index(drop=True)
+
+    @staticmethod
+    def _is_nse_bar(row) -> bool:
+        """Row-level NSE session filter for range fetch."""
+        try:
+            dt = pd.to_datetime(row["datetime"])
+            if dt.tzinfo is not None:
+                dt_ist = dt.tz_convert("Asia/Kolkata")
+            else:
+                dt_ist = dt.tz_localize("UTC").tz_convert("Asia/Kolkata")
+            h, m = dt_ist.hour, dt_ist.minute
+            return (h, m) >= (9, 15) and (h, m) <= (15, 30)
+        except Exception:
+            return True
 
 
 class MockCandleAdapter(BaseCandleAdapter):
