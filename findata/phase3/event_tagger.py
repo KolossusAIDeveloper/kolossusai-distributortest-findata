@@ -76,7 +76,8 @@ _PATTERNS: dict[str, list[str]] = {
     "regulatory_action": [
         r"\bsebi\s+order\b",
         r"\bsebi\s+notice\b",
-        r"\bshow\s+cause\s+notice\b",
+        r"\bshow[\s-]?cause[\s-]?notice\b",
+        r"\bshowcause\s+notice\b",
         r"\badjudication\s+order\b",
         r"\benforcemen[t]?\s+action\b",
         r"\bcourt\s+order\b",
@@ -165,7 +166,7 @@ _PATTERNS: dict[str, list[str]] = {
         r"\bdelayed\s+payment\b",
     ],
     "fraud_allegation": [
-        r"\bfraud\b",
+        r"\bfraudul?\w*\b",
         r"\bforensic\s+audit\b",
         r"\bwhistleblower\b",
         r"\bembezzlement\b",
