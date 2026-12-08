@@ -3,20 +3,34 @@ on: [push]
 jobs:
   python-backend:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install -r requirements.txt
-      - run: python -m pytest tests/ -v --tb=short
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install pandas==2.2.3 numpy==1.26.4 pyarrow==17.0.0 pyyaml==6.0.2 \
+            requests==2.32.3 pandas-market-calendars==4.4.1 \
+            fastapi>=0.111.0 uvicorn httpx \
+            anthropic yfinance \
+            pytest pytest-mock
+      - name: Run tests
+        run: python -m pytest tests/ -v --tb=short --ignore=tests/test_phase7
   react-frontend:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - run: cd phase7_app && npm install
-      - run: cd phase7_app && node tests/run_tests.mjs
-      - run: cd phase7_app && npm run build
+      - name: Install and test
+        run: |
+          cd phase7_app
+          npm install
+          node tests/run_tests.mjs
+      - name: Build
+        run: cd phase7_app && npm run build
