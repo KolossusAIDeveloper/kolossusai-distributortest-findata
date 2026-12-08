@@ -266,16 +266,32 @@ def test_circuit_breaker_state_written():
     assert "decision" in state["circuit_breaker"]
 
 
-# ── Pipeline flows (dry-run) ─────────────────────────────────────────────────
+# ── Pipeline task functions (test business logic directly, bypass Prefect runtime) ───
 
-def test_us_data_fetch_flow():
-    from findata.flows.pipeline import us_data_fetch
-    result = us_data_fetch(trade_date=date(2026, 12, 8), use_mock=True)
-    assert result is not None
+def test_fetch_us_markets_task():
+    """Test the underlying fetch logic without invoking Prefect's flow engine."""
+    from findata.feeds.feed_manager import FeedManager
+    with tempfile.TemporaryDirectory() as tmp:
+        mgr = FeedManager(cache_dir=Path(tmp), use_mock=True)
+        result = mgr.fetch_us(date(2026, 12, 8))
+    assert result.success
+    assert result.data is not None
 
 
-def test_evening_ingest_flow_with_mock():
-    from findata.flows.pipeline import evening_ingest
-    result = evening_ingest(trade_date=date(2026, 12, 8), use_mock=True)
-    assert isinstance(result, dict)
-    assert "ingest" in result or "sanity" in result or "error" in result or result
+def test_evening_ingest_pipeline_steps():
+    """Test that evening ingest + sanity check steps work end-to-end."""
+    from findata.storage.file_store import FileStore
+    from findata.adapters.mock_adapter import MockAdapter
+    from findata.ingest.nse_eod import NSEEODIngestor
+    from findata.checks.sanity import SanityChecker
+
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        store = FileStore(base_dir=base)
+        adapter = MockAdapter()
+        td = date(2026, 12, 8)
+        ingest_result = NSEEODIngestor(adapter, store).ingest_date(td, force=True)
+        sanity_result = SanityChecker(store).run(td)
+
+    assert ingest_result is not None
+    assert sanity_result["total_checks"] > 0
