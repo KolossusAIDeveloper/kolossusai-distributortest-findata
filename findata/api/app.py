@@ -1,0 +1,618 @@
+"""
+FinData Public REST API — FastAPI
+
+Endpoints:
+    GET /api/health                  — liveness check
+    GET /api/home/snapshot           — morning brief, Nifty/BankNifty, mood, events
+    GET /api/tips/today              — watchlist + locked tip cards + avoid list
+    GET /api/market/snapshot         — sector heatmap, US/Asia/global data, FII/DII
+
+Data sources (all read-only, no live calls per user request):
+    - state/YYYY-MM-DD.json          — today's pipeline state (candidates, tips, vetoes)
+    - data/feeds/                    — cached US + Asia feed JSON
+    - data/bhavcopy/                 — cached NSE bhavcopy Parquet (for FII/DII proxy)
+    - data/fii_dii/                  — cached FII/DII Parquet
+    - findata/phase3/us_global_mapper — sector heatmap scores
+
+Every response carries:
+    last_updated  — ISO-8601 UTC timestamp of the most recent underlying data
+    data_status   — "fresh" / "delayed" / "stale" / "unavailable"
+    paper_mode    — always true in v1
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# App setup
+# ---------------------------------------------------------------------------
+
+app = FastAPI(
+    title="FinData API",
+    version="1.0.0",
+    description="Pre-market and intraday ideas for NSE — read-only, paper/internal mode.",
+    docs_url="/api/docs",
+    redoc_url="/api/redoc",
+    openapi_url="/api/openapi.json",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],          # tighten before public launch
+    allow_methods=["GET"],
+    allow_headers=["*"],
+)
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+DATA_DIR = Path(os.environ.get("FINDATA_DATA_DIR", "data"))
+STATE_DIR = Path(os.environ.get("FINDATA_STATE_DIR", "state"))
+FEEDS_CACHE = DATA_DIR / "feeds"
+STALE_THRESHOLD_MINUTES = int(os.environ.get("STALE_THRESHOLD_MINUTES", "90"))
+
+PAPER_DISCLAIMER = "Paper / Internal mode. Not investment advice."
+RISK_WARNING = "Intraday trading carries a high risk of loss."
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _data_status(last_updated: Optional[datetime]) -> str:
+    if last_updated is None:
+        return "unavailable"
+    age = (_utcnow() - last_updated).total_seconds() / 60
+    if age <= 2:
+        return "fresh"
+    if age <= STALE_THRESHOLD_MINUTES:
+        return "delayed"
+    return "stale"
+
+
+def _parse_dt(val: Any) -> Optional[datetime]:
+    if val is None:
+        return None
+    try:
+        s = str(val).rstrip("Z")
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except (ValueError, TypeError):
+        return None
+
+
+def _load_state(trade_date: date) -> Dict[str, Any]:
+    path = STATE_DIR / f"{trade_date.isoformat()}.json"
+    if not path.exists():
+        return {}
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        logger.warning("Failed to read state %s: %s", path, e)
+        return {}
+
+
+def _load_feed_cache(feed_name: str) -> Optional[Dict[str, Any]]:
+    """Load the most recent cached JSON file for a feed."""
+    feed_dir = FEEDS_CACHE / feed_name
+    if not feed_dir.exists():
+        return None
+    files = sorted(feed_dir.glob("*.json"), reverse=True)
+    if not files:
+        return None
+    try:
+        with open(files[0]) as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        logger.warning("Failed to read feed cache %s: %s", files[0], e)
+        return None
+
+
+def _load_fii_dii(trade_date: date) -> Optional[Dict[str, Any]]:
+    """Read FII/DII from Parquet cache; fall back to state file."""
+    try:
+        import pandas as pd
+        path = DATA_DIR / "fii_dii" / f"date={trade_date.isoformat()}" / "part0.parquet"
+        if path.exists():
+            df = pd.read_parquet(path)
+            if not df.empty:
+                row = df.iloc[-1].to_dict()
+                return {
+                    "fii_net": float(row.get("FII_NET_CASH", row.get("fii_net", 0))),
+                    "dii_net": float(row.get("DII_NET_CASH", row.get("dii_net", 0))),
+                    "date": trade_date.isoformat(),
+                    "source": "parquet",
+                }
+    except Exception as e:
+        logger.debug("FII/DII parquet read failed: %s", e)
+    return None
+
+
+def _sector_heatmap() -> List[Dict[str, Any]]:
+    """Return sector scores from the US/Global mapper if available."""
+    try:
+        from findata.phase3.us_global_mapper import USGlobalMapper
+        mapper = USGlobalMapper(cache_dir=FEEDS_CACHE)
+        us_data = _load_feed_cache("us_markets") or {}
+        asia_data = _load_feed_cache("asia_markets") or {}
+        combined = {**us_data, **asia_data}
+        if combined:
+            result = mapper.compute_sector_scores(combined)
+            if result and "sector_scores" in result:
+                return result["sector_scores"]
+    except Exception as e:
+        logger.debug("Sector heatmap failed: %s", e)
+
+    # Fallback: neutral placeholder heatmap
+    sectors = [
+        "IT", "FINANCIALS", "PHARMA", "AUTO", "FMCG",
+        "ENERGY", "METALS", "REALTY", "INFRA", "CHEMICALS",
+        "AVIATION", "PAINTS",
+    ]
+    return [{"sector": s, "score": 0.0, "mood": "NEUTRAL", "signals": []} for s in sectors]
+
+
+# ---------------------------------------------------------------------------
+# Pydantic response models
+# ---------------------------------------------------------------------------
+
+
+class MarketIndex(BaseModel):
+    name: str
+    value: float
+    change_pct: float
+    source: str = "cache"
+    delayed: bool = False
+
+
+class TipCard(BaseModel):
+    symbol: str
+    bias: str
+    reason: str
+    quality_status: str
+    quality_score: int
+    confidence: str
+    status: str
+    entry: Optional[float] = None
+    stop_loss: Optional[float] = None
+    target1: Optional[float] = None
+    target2: Optional[float] = None
+    risk_reward: Optional[float] = None
+    invalid_if: Optional[str] = None
+    next_event: Optional[str] = None
+    locked: bool = False
+
+
+class AvoidEntry(BaseModel):
+    symbol: str
+    reason: str
+    veto_type: str = "hard"
+
+
+class HomeSnapshot(BaseModel):
+    trade_date: str
+    market_status: str
+    nifty: Optional[MarketIndex] = None
+    bank_nifty: Optional[MarketIndex] = None
+    india_vix: Optional[MarketIndex] = None
+    gift_nifty: Optional[MarketIndex] = None
+    expected_gap_pct: Optional[float] = None
+    mood: str = "NEUTRAL"
+    mood_score: float = 0.0
+    key_events: List[str] = Field(default_factory=list)
+    alerts: List[str] = Field(default_factory=list)
+    morning_brief: str = ""
+    last_updated: str
+    data_status: str
+    paper_mode: bool = True
+    disclaimer: str = PAPER_DISCLAIMER
+
+
+class TipsToday(BaseModel):
+    trade_date: str
+    stage: str           # "pre_market" / "levels_locked" / "live" / "closed"
+    watchlist: List[TipCard] = Field(default_factory=list)
+    avoid_today: List[AvoidEntry] = Field(default_factory=list)
+    tip_count: int = 0
+    avoid_count: int = 0
+    last_updated: str
+    data_status: str
+    paper_mode: bool = True
+    disclaimer: str = PAPER_DISCLAIMER
+    risk_warning: str = RISK_WARNING
+
+
+class SectorTile(BaseModel):
+    sector: str
+    score: float
+    mood: str
+
+
+class FIIDIIData(BaseModel):
+    fii_net: float = 0.0
+    dii_net: float = 0.0
+    date: str = ""
+    source: str = "unavailable"
+    block_deal_flag: bool = False
+
+
+class MarketSnapshot(BaseModel):
+    trade_date: str
+    sectors: List[SectorTile] = Field(default_factory=list)
+    us_markets: Dict[str, Any] = Field(default_factory=dict)
+    asia_markets: Dict[str, Any] = Field(default_factory=dict)
+    fii_dii: FIIDIIData = Field(default_factory=FIIDIIData)
+    commodities: Dict[str, Any] = Field(default_factory=dict)
+    forex: Dict[str, Any] = Field(default_factory=dict)
+    last_updated: str
+    data_status: str
+    paper_mode: bool = True
+    disclaimer: str = PAPER_DISCLAIMER
+
+
+# ---------------------------------------------------------------------------
+# /api/health
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok", "time": _utcnow().isoformat()}
+
+
+# ---------------------------------------------------------------------------
+# /api/home/snapshot
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/home/snapshot", response_model=HomeSnapshot)
+def home_snapshot():
+    today = date.today()
+    state = _load_state(today)
+
+    # ── timestamps ──────────────────────────────────────────────────────────
+    state_updated = _parse_dt(state.get("_last_updated"))
+    us_cache = _load_feed_cache("us_markets") or {}
+    asia_cache = _load_feed_cache("asia_markets") or {}
+    feed_updated = _parse_dt(
+        asia_cache.get("fetched_at") or us_cache.get("fetched_at")
+    )
+    last_dt = max(
+        (dt for dt in [state_updated, feed_updated] if dt),
+        default=None,
+    )
+    last_updated = (last_dt or _utcnow()).isoformat()
+    data_status = _data_status(last_dt)
+
+    # ── market indices ───────────────────────────────────────────────────────
+    # Try live feed cache first, then fall back to state file
+    nifty_data = (
+        asia_cache.get("NIFTY") or
+        state.get("nifty") or
+        {"close": 0.0, "change_pct": 0.0}
+    )
+    bnifty_data = (
+        asia_cache.get("BANK_NIFTY") or
+        state.get("bank_nifty") or
+        {"close": 0.0, "change_pct": 0.0}
+    )
+    vix_data = (
+        us_cache.get("VIX") or
+        asia_cache.get("INDIA_VIX") or
+        state.get("india_vix") or
+        {"close": 0.0, "change_pct": 0.0}
+    )
+    gift_data = (
+        asia_cache.get("SGX_NIFTY") or
+        state.get("gift_nifty") or
+        {"close": 0.0, "change_pct": 0.0, "delayed": True}
+    )
+
+    def _idx(d: Dict, name: str, delayed: bool = False) -> MarketIndex:
+        return MarketIndex(
+            name=name,
+            value=float(d.get("close", d.get("value", 0.0))),
+            change_pct=float(d.get("change_pct", 0.0)),
+            source=d.get("source", "cache"),
+            delayed=bool(d.get("delayed", delayed)),
+        )
+
+    # ── mood & regime ────────────────────────────────────────────────────────
+    mood_score = float(state.get("regime_score", state.get("mood_score", 0.0)))
+    if mood_score > 0.3:
+        mood = "BULLISH"
+    elif mood_score < -0.3:
+        mood = "BEARISH"
+    else:
+        mood = "NEUTRAL"
+
+    # ── expected gap ─────────────────────────────────────────────────────────
+    expected_gap = state.get("expected_gap_pct")
+    if expected_gap is None and gift_data.get("change_pct"):
+        expected_gap = round(float(gift_data["change_pct"]) * 0.85, 2)
+
+    # ── key events & alerts ──────────────────────────────────────────────────
+    key_events: List[str] = state.get("key_events", [])
+    alerts: List[str] = []
+    if state.get("day_kill_switch"):
+        alerts.append("Day kill switch active — no tips published today.")
+    for tag in state.get("high_severity_alerts", []):
+        alerts.append(str(tag))
+    vetoed = state.get("vetoed_symbols", [])
+    if vetoed:
+        alerts.append(f"{len(vetoed)} stock(s) vetoed by news/quality gate today.")
+
+    # ── morning brief ────────────────────────────────────────────────────────
+    brief_parts = []
+    us_spx = us_cache.get("S&P500") or us_cache.get("SPY")
+    if us_spx:
+        chg = float(us_spx.get("change_pct", 0))
+        brief_parts.append(
+            f"US: S&P 500 {'▲' if chg >= 0 else '▼'} {abs(chg):.1f}%"
+        )
+    if gift_data.get("change_pct"):
+        gchg = float(gift_data["change_pct"])
+        brief_parts.append(
+            f"Gift Nifty: {'▲' if gchg >= 0 else '▼'} {abs(gchg):.2f}% (delayed)"
+        )
+    if expected_gap is not None:
+        brief_parts.append(
+            f"Expected gap: {'▲' if expected_gap >= 0 else '▼'} {abs(expected_gap):.2f}%"
+        )
+    morning_brief = " · ".join(brief_parts) if brief_parts else "Data being prepared."
+
+    # ── market status ────────────────────────────────────────────────────────
+    now_ist = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+    h, m = now_ist.hour, now_ist.minute
+    if today.weekday() >= 5:
+        market_status = "closed"
+    elif h < 9 or (h == 9 and m < 15):
+        market_status = "pre_open"
+    elif h < 15 or (h == 15 and m < 30):
+        market_status = "open"
+    else:
+        market_status = "closed"
+
+    return HomeSnapshot(
+        trade_date=today.isoformat(),
+        market_status=market_status,
+        nifty=_idx(nifty_data, "NIFTY 50"),
+        bank_nifty=_idx(bnifty_data, "BANK NIFTY"),
+        india_vix=_idx(vix_data, "INDIA VIX"),
+        gift_nifty=_idx(gift_data, "GIFT NIFTY", delayed=True),
+        expected_gap_pct=expected_gap,
+        mood=mood,
+        mood_score=mood_score,
+        key_events=key_events[:5],
+        alerts=alerts[:5],
+        morning_brief=morning_brief,
+        last_updated=last_updated,
+        data_status=data_status,
+    )
+
+
+# ---------------------------------------------------------------------------
+# /api/tips/today
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/tips/today", response_model=TipsToday)
+def tips_today():
+    today = date.today()
+    state = _load_state(today)
+
+    state_updated = _parse_dt(state.get("_last_updated"))
+    last_updated = (state_updated or _utcnow()).isoformat()
+    data_status = _data_status(state_updated)
+
+    # ── stage detection ──────────────────────────────────────────────────────
+    now_ist = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+    h, m = now_ist.hour, now_ist.minute
+    locked_tips_raw = state.get("locked_tips", [])
+    watchlist_raw = state.get("watchlist", state.get("approved_watchlist", []))
+
+    if today.weekday() >= 5:
+        stage = "closed"
+    elif h < 8 or (h == 8 and m < 45):
+        stage = "pre_market"
+    elif h < 9 or (h == 9 and m < 15):
+        if locked_tips_raw:
+            stage = "levels_locked"
+        else:
+            stage = "pre_market"
+    elif h < 15 or (h == 15 and m < 30):
+        stage = "live"
+    else:
+        stage = "closed"
+
+    # ── build tip cards ──────────────────────────────────────────────────────
+    watchlist: List[TipCard] = []
+
+    # Prefer locked tips if available (Stage 2+)
+    source_tips = locked_tips_raw if locked_tips_raw else watchlist_raw
+    for tip in source_tips:
+        locked = bool(tip.get("entry") and tip.get("stop_loss"))
+        rr = None
+        entry = tip.get("entry")
+        sl = tip.get("stop_loss")
+        t1 = tip.get("target1")
+        if entry and sl and t1 and entry != sl:
+            risk = abs(entry - sl)
+            reward = abs(t1 - entry)
+            rr = round(reward / risk, 2) if risk > 0 else None
+
+        watchlist.append(TipCard(
+            symbol=tip.get("symbol", ""),
+            bias=tip.get("bias", "Bullish"),
+            reason=tip.get("reason", tip.get("rationale", "")),
+            quality_status=tip.get("quality_status", tip.get("quality", "Pass")),
+            quality_score=int(tip.get("quality_score", 70)),
+            confidence=tip.get("confidence", "Medium"),
+            status=tip.get("status", "Watchlist"),
+            entry=float(entry) if entry else None,
+            stop_loss=float(sl) if sl else None,
+            target1=float(t1) if t1 else None,
+            target2=float(tip.get("target2")) if tip.get("target2") else None,
+            risk_reward=rr,
+            invalid_if=tip.get("invalid_if"),
+            next_event=tip.get("next_event"),
+            locked=locked,
+        ))
+
+    # ── avoid today ──────────────────────────────────────────────────────────
+    avoid_today: List[AvoidEntry] = []
+    for sym in state.get("vetoed_symbols", []):
+        avoid_today.append(AvoidEntry(
+            symbol=sym if isinstance(sym, str) else sym.get("symbol", ""),
+            reason="Hard veto — quality gate / news flag",
+            veto_type="hard",
+        ))
+    for sym in state.get("soft_avoid", []):
+        avoid_today.append(AvoidEntry(
+            symbol=sym if isinstance(sym, str) else sym.get("symbol", ""),
+            reason="Soft penalty — caution signal",
+            veto_type="soft",
+        ))
+
+    return TipsToday(
+        trade_date=today.isoformat(),
+        stage=stage,
+        watchlist=watchlist,
+        avoid_today=avoid_today,
+        tip_count=len(watchlist),
+        avoid_count=len(avoid_today),
+        last_updated=last_updated,
+        data_status=data_status,
+    )
+
+
+# ---------------------------------------------------------------------------
+# /api/market/snapshot
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/market/snapshot", response_model=MarketSnapshot)
+def market_snapshot():
+    today = date.today()
+
+    us_cache = _load_feed_cache("us_markets") or {}
+    asia_cache = _load_feed_cache("asia_markets") or {}
+
+    # Latest timestamp across both feeds
+    us_dt = _parse_dt(us_cache.get("fetched_at"))
+    asia_dt = _parse_dt(asia_cache.get("fetched_at"))
+    last_dt = max((dt for dt in [us_dt, asia_dt] if dt), default=None)
+    last_updated = (last_dt or _utcnow()).isoformat()
+    data_status = _data_status(last_dt)
+
+    # ── sector heatmap ───────────────────────────────────────────────────────
+    raw_sectors = _sector_heatmap()
+    sectors = [
+        SectorTile(
+            sector=s.get("sector", ""),
+            score=round(float(s.get("score", 0.0)), 3),
+            mood=s.get("mood", "NEUTRAL"),
+        )
+        for s in raw_sectors
+    ]
+
+    # ── US markets ───────────────────────────────────────────────────────────
+    us_markets: Dict[str, Any] = {}
+    US_KEYS = ["S&P500", "SPY", "NASDAQ", "QQQ", "DOW", "DIA", "VIX", "VXX",
+               "US_10Y", "DXY", "CRUDE", "GOLD"]
+    for k in US_KEYS:
+        v = us_cache.get(k)
+        if v:
+            us_markets[k] = {
+                "value": float(v.get("close", v.get("value", 0))),
+                "change_pct": float(v.get("change_pct", 0)),
+                "source": v.get("source", "cache"),
+            }
+
+    # ── Asia markets ─────────────────────────────────────────────────────────
+    asia_markets: Dict[str, Any] = {}
+    ASIA_KEYS = ["NIKKEI", "HANG_SENG", "SHANGHAI", "KOSPI", "TAIWAN",
+                 "SGX_NIFTY", "INDIA_VIX"]
+    for k in ASIA_KEYS:
+        v = asia_cache.get(k)
+        if v:
+            asia_markets[k] = {
+                "value": float(v.get("close", v.get("value", 0))),
+                "change_pct": float(v.get("change_pct", 0)),
+                "source": v.get("source", "cache"),
+                "delayed": bool(v.get("delayed", False)),
+            }
+
+    # ── Commodities ──────────────────────────────────────────────────────────
+    commodities: Dict[str, Any] = {}
+    COMM_KEYS = ["CRUDE", "GOLD", "SILVER", "COPPER", "NATURAL_GAS"]
+    for k in COMM_KEYS:
+        v = us_cache.get(k) or asia_cache.get(k)
+        if v:
+            commodities[k] = {
+                "value": float(v.get("close", v.get("value", 0))),
+                "change_pct": float(v.get("change_pct", 0)),
+            }
+
+    # ── Forex ────────────────────────────────────────────────────────────────
+    forex: Dict[str, Any] = {}
+    for k in ["USDINR", "EURUSD", "USDJPY", "DXY"]:
+        v = us_cache.get(k) or asia_cache.get(k)
+        if v:
+            forex[k] = {
+                "value": float(v.get("close", v.get("value", 0))),
+                "change_pct": float(v.get("change_pct", 0)),
+            }
+
+    # ── FII/DII ──────────────────────────────────────────────────────────────
+    fii_dii_raw = _load_fii_dii(today)
+    state = _load_state(today)
+    if fii_dii_raw is None:
+        fii_dii_state = state.get("fii_dii", {})
+        fii_dii_raw = {
+            "fii_net": float(fii_dii_state.get("fii_net", 0)),
+            "dii_net": float(fii_dii_state.get("dii_net", 0)),
+            "date": today.isoformat(),
+            "source": "state_file" if fii_dii_state else "unavailable",
+        }
+    block_deal = bool(state.get("block_deal_distortion", False))
+    fii_dii = FIIDIIData(
+        fii_net=fii_dii_raw.get("fii_net", 0.0),
+        dii_net=fii_dii_raw.get("dii_net", 0.0),
+        date=fii_dii_raw.get("date", today.isoformat()),
+        source=fii_dii_raw.get("source", "unavailable"),
+        block_deal_flag=block_deal,
+    )
+
+    return MarketSnapshot(
+        trade_date=today.isoformat(),
+        sectors=sectors,
+        us_markets=us_markets,
+        asia_markets=asia_markets,
+        fii_dii=fii_dii,
+        commodities=commodities,
+        forex=forex,
+        last_updated=last_updated,
+        data_status=data_status,
+    )
