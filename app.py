@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
+# st.components.v1.html removed in Streamlit 1.42+; use st.html() instead
 
 # ─── Page config ────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -67,7 +67,7 @@ _THEME_JS = f"""
 }})();
 </script>
 """
-components.html(_THEME_JS, height=0)
+st.html(_THEME_JS)
 
 # Theme state
 if "theme" not in st.session_state:
@@ -163,9 +163,8 @@ with col_theme:
     if st.button(theme_label, key="theme_toggle"):
         new_theme = "light" if st.session_state["theme"] == "dark" else "dark"
         st.session_state["theme"] = new_theme
-        components.html(
-            f"<script>window._findata_setTheme && window._findata_setTheme('{new_theme}');</script>",
-            height=0,
+        st.html(
+            f"<script>window._findata_setTheme && window._findata_setTheme('{new_theme}');</script>"
         )
 
 # Compliance banners
@@ -218,6 +217,7 @@ from findata.checks.sanity import SanityChecker
 
 # Shared temp store (session-scoped, written to /tmp for the demo)
 DEMO_DIR = Path("/tmp/findata_demo")
+DATA_DIR = DEMO_DIR / "data"
 
 @st.cache_resource
 def get_store():
