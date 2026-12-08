@@ -1,0 +1,18 @@
+__pycache__/
+*.pyc
+*.pyo
+.env
+.env.*
+secrets.*
+*.secret
+venv/
+.venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+# Keep data/state/logs out of version control (generated at runtime)
+data/
+state/
+logs/
+*.lock

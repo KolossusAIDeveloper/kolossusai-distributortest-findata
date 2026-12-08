@@ -1,9 +1,8 @@
 """
-FinData — Phase 1A Foundation
-NSE Intraday Stock Ideas System
+FinData — Phase 1B: US/Asia Feeds, Broker Adapter, Holiday Calendar,
+Circuit Breaker, Prefect Scheduling.
 
-Demonstrates: storage layer, mock adapter, NSE EOD ingest,
-split/bonus price adjustment, sanity checks, audit log.
+Builds on Phase 1A storage, mock adapter, NSE EOD ingest, audit log.
 """
 
 import json
@@ -19,7 +18,7 @@ import streamlit.components.v1 as components
 
 # ─── Page config ────────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="FinData — Phase 1A",
+    page_title="FinData — Phase 1B",
     page_icon="📊",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -242,8 +241,9 @@ No scoring, no tips, no live data — just rock-solid ingestion, storage, and au
 """)
 
     tab1, tab2, tab3, tab4 = st.tabs([
-        "📁 Folder Structure", "🗄️ Parquet Schemas", "📄 State File", "📝 Audit Record"
+        "📁 Folder Structure", "🗄️ Parquet Schemas", "📄 State File", "📝 Audit Record",
     ])
+    # Phase 1B tabs are in the Phase 1B section below
 
     with tab1:
         st.markdown("#### Project folder layout")
@@ -750,3 +750,314 @@ If any CRITICAL check fails: **pipeline halts, nothing is published, analyst is 
 | 7 | Dividend-adjusted prices (Yahoo Adj Close) are NOT used — only split/bonus | ✅ Implemented |
 | 8 | Delisted stocks NOT included in Phase 1A universe (flagged, not silently ignored) | ✅ Noted |
 """)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PHASE 1B — US/Asia Feeds, Broker Adapter, Holiday Calendar, Circuit Breaker
+# ══════════════════════════════════════════════════════════════════════════════
+st.markdown("---")
+st.markdown("## Phase 1B — External Feeds, Broker Adapter, Schedules")
+st.markdown('<div class="banner">⚡ Paper / Internal mode — Phase 1B data feeds are mock (offline). Live feeds require yfinance install.</div>', unsafe_allow_html=True)
+
+from findata.feeds.feed_manager import FeedManager
+from findata.broker.mock_broker import MockBrokerAdapter
+from findata.calendars.holiday_calendar import HolidayCalendar, day_status
+from findata.checks.circuit_breaker import CircuitBreaker
+
+p1b_tab1, p1b_tab2, p1b_tab3, p1b_tab4, p1b_tab5 = st.tabs([
+    "🌍 US & Asia Feeds", "🏦 Broker Adapter", "📅 Holiday Calendar",
+    "🚦 Full Circuit Breaker", "⚙️ Prefect Schedule"
+])
+
+# ── Phase 1B Tab 1: US & Asia Feeds ─────────────────────────────────────────
+with p1b_tab1:
+    st.markdown("#### Market Data Feeds")
+    st.info("All data shown is **mock/synthetic** (deterministic, seeded by date). Wire in `use_mock=False` with yfinance for live data.")
+
+    feed_date = st.date_input("Feed date", value=date.today(), key="feed_date_1b")
+    feed_mgr = FeedManager(cache_dir=DATA_DIR / "feeds", use_mock=True)
+
+    col_us, col_asia = st.columns(2)
+
+    with col_us:
+        st.markdown("**🇺🇸 US Markets (2:30 AM IST fetch)**")
+        us_result = feed_mgr.fetch_us(feed_date)
+        status_icon = "✅" if us_result.success else "❌"
+        stale_flag = " ⚠️ STALE" if us_result.stale else ""
+        cache_flag = " 💾 cached" if us_result.cache_hit else ""
+        st.caption(f"{status_icon} Source: `{us_result.source}`{stale_flag}{cache_flag}")
+
+        if us_result.data and "quotes" in us_result.data:
+            quotes = us_result.data["quotes"]
+            rows = []
+            for key, q in sorted(quotes.items()):
+                if isinstance(q, dict) and q.get("close") is not None:
+                    chg = q.get("change_pct", 0)
+                    arrow = "▲" if chg >= 0 else "▼"
+                    color = "green" if chg >= 0 else "red"
+                    rows.append({
+                        "Symbol": key,
+                        "Ticker": q.get("ticker", ""),
+                        "Close": q.get("close", ""),
+                        "Chg %": f"{chg:+.2f}%",
+                    })
+            if rows:
+                df_us = pd.DataFrame(rows)
+                st.dataframe(df_us, use_container_width=True, hide_index=True)
+
+    with col_asia:
+        st.markdown("**🌏 Asia / Gift Nifty / USD-INR (5:30–7:30 AM IST fetch)**")
+        asia_result = feed_mgr.fetch_asia(feed_date)
+        status_icon = "✅" if asia_result.success else "❌"
+        stale_flag = " ⚠️ STALE" if asia_result.stale else ""
+        gift_avail = asia_result.data.get("gift_nifty_available", False) if asia_result.data else False
+        gift_flag = " ✅ Gift Nifty available" if gift_avail else " ⚠️ Gift Nifty delayed/unavailable"
+        st.caption(f"{status_icon} Source: `{asia_result.source}`{stale_flag} |{gift_flag}")
+
+        if asia_result.data and "quotes" in asia_result.data:
+            quotes = asia_result.data["quotes"]
+            rows = []
+            for key, q in sorted(quotes.items()):
+                if isinstance(q, dict):
+                    close = q.get("close")
+                    chg = q.get("change_pct")
+                    rows.append({
+                        "Symbol": key,
+                        "Close": close if close is not None else "N/A",
+                        "Chg %": f"{chg:+.2f}%" if chg is not None else "N/A",
+                        "Note": q.get("note", ""),
+                    })
+            if rows:
+                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    st.markdown("---")
+    st.markdown("**Indian sector ↔ global asset mapping** (used by scoring engine)")
+    mapping_rows = [
+        ["Nasdaq / XLK / INFY / WIT", "IT & Tech"],
+        ["XLF / HDB / IBN", "Banks & NBFCs"],
+        ["XLV / RDY", "Pharma"],
+        ["Crude WTI", "ONGC, OMCs, Paints, Airlines"],
+        ["Gold / Silver", "Jewellers"],
+        ["Copper / Aluminium", "Steel & Metals"],
+        ["US 10Y Yield / DXY", "Banks, NBFCs, IT exporters, Pharma exporters"],
+        ["India VIX", "Broad market regime"],
+        ["USD/INR", "IT exporters, Pharma, Auto"],
+        ["Gift Nifty / SGX proxy", "Nifty 50 gap-up / gap-down direction"],
+    ]
+    st.dataframe(pd.DataFrame(mapping_rows, columns=["Global Asset / ADR", "Indian Sector Proxy"]),
+                 use_container_width=True, hide_index=True)
+
+# ── Phase 1B Tab 2: Broker Adapter ──────────────────────────────────────────
+with p1b_tab2:
+    st.markdown("#### Broker Read-Only Adapter")
+    st.info("Active adapter: **MockBrokerAdapter** (offline). Set `BROKER_ADAPTER=kite|dhan|upstox|angel` env var to switch. Only READ-ONLY market-data scopes are requested.")
+
+    broker = MockBrokerAdapter()
+    st.markdown(f"**Adapter:** `{broker.name()}`")
+    hc = broker.health_check()
+    st.json(hc)
+
+    st.markdown("---")
+    st.markdown("**Live Quotes (mock)**")
+    symbols_input = st.text_input("Symbols (comma-separated)", "RELIANCE,INFY,TCS,HDFCBANK,ICICIBANK", key="broker_syms")
+    symbols = [s.strip().upper() for s in symbols_input.split(",") if s.strip()]
+    if st.button("Fetch Quotes", key="fetch_quotes_btn"):
+        quotes = broker.get_quote(symbols)
+        rows = []
+        for sym, q in quotes.items():
+            rows.append({
+                "Symbol": q.symbol,
+                "LTP": q.ltp,
+                "Open": q.open,
+                "High": q.high,
+                "Low": q.low,
+                "Prev Close": q.close,
+                "Volume": f"{q.volume:,}",
+                "Stale": "⚠️" if q.stale else "✅",
+            })
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    st.markdown("---")
+    st.markdown("**Pre-Open IEP Quotes (mock — simulates 9:00–9:08 AM window)**")
+    if st.button("Fetch IEP Quotes", key="fetch_iep_btn"):
+        iep_quotes = broker.get_preopen_quotes(symbols)
+        rows = []
+        for sym, q in iep_quotes.items():
+            rows.append({
+                "Symbol": q.symbol,
+                "IEP": q.iep,
+                "IEP Volume": f"{q.iep_volume:,}" if q.iep_volume else "N/A",
+                "Buy Qty": f"{q.total_buy_qty:,}" if q.total_buy_qty else "N/A",
+                "Sell Qty": f"{q.total_sell_qty:,}" if q.total_sell_qty else "N/A",
+                "Valid": "✅" if q.valid else "❌ INVALID — fallback to 9:15 open",
+                "Source": q.source,
+            })
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        st.caption("⚠️ Fail-closed rule: if IEP is missing/invalid, Stage 2 falls back to 9:15 open price.")
+
+    st.markdown("---")
+    st.markdown("**Available Broker Adapters**")
+    adapters_info = [
+        {"Adapter": "MockBrokerAdapter", "Status": "✅ Active (offline)", "Requires": "Nothing", "Scopes": "N/A"},
+        {"Adapter": "KiteBrokerAdapter", "Status": "🔧 Stub (ready to wire)", "Requires": "KITE_API_KEY, KITE_ACCESS_TOKEN", "Scopes": "market-data only"},
+        {"Adapter": "DhanBrokerAdapter", "Status": "📋 Planned", "Requires": "DHAN_CLIENT_ID, DHAN_ACCESS_TOKEN", "Scopes": "market-data only"},
+        {"Adapter": "UpstoxBrokerAdapter", "Status": "📋 Planned", "Requires": "UPSTOX_API_KEY, UPSTOX_SECRET", "Scopes": "market-data only"},
+    ]
+    st.dataframe(pd.DataFrame(adapters_info), use_container_width=True, hide_index=True)
+
+# ── Phase 1B Tab 3: Holiday Calendar ────────────────────────────────────────
+with p1b_tab3:
+    st.markdown("#### Market Holiday Calendar")
+    cal = HolidayCalendar()
+
+    cal_col1, cal_col2 = st.columns(2)
+    with cal_col1:
+        check_d = st.date_input("Check date", value=date.today(), key="cal_date_1b")
+    with cal_col2:
+        st.markdown("")
+
+    status = day_status(check_d)
+    india_ok = status["india_trading"]
+    us_ok = status["us_trading"]
+    action = status["action"]
+
+    st.markdown(f"""
+| Field | Value |
+|---|---|
+| Date | {check_d} |
+| India (NSE) | {"✅ Trading day" if india_ok else f"❌ Holiday: {status['india_holiday_name']}"} |
+| US (NYSE) | {"✅ Trading day" if us_ok else "⚠️ US holiday"} |
+| Pipeline action | `{action}` |
+""")
+
+    if action == "HALT_NO_PUBLISH":
+        st.error("🚨 Indian market holiday — pipeline will HALT. Nothing published today.")
+    elif action == "PUBLISH_US_UNAVAILABLE":
+        st.warning("⚠️ US holiday — US module unavailable. Weights redistributed. Fewer tips expected.")
+    else:
+        st.success("✅ Normal trading day — all modules active.")
+
+    st.markdown("---")
+    st.markdown("**Upcoming Indian holidays (2026)**")
+    from findata.calendars.holiday_calendar import NSE_HOLIDAYS_2026
+    holiday_rows = sorted([{"Date": d.isoformat(), "Day": d.strftime("%A"), "Exchange": "NSE"} for d in NSE_HOLIDAYS_2026],
+                          key=lambda x: x["Date"])
+    st.dataframe(pd.DataFrame(holiday_rows), use_container_width=True, hide_index=True)
+
+# ── Phase 1B Tab 4: Full Circuit Breaker ────────────────────────────────────
+with p1b_tab4:
+    st.markdown("#### Full Circuit Breaker — Phase 1B")
+    st.info("Phase 1B circuit breaker checks: Indian holiday, US holiday, NSE dataset sanity, US feed, Asia feed.")
+
+    cb_date = st.date_input("Trade date", value=date.today(), key="cb_date_1b")
+
+    cb_col1, cb_col2 = st.columns([1, 3])
+    with cb_col1:
+        run_cb_btn = st.button("▶ Run Full Circuit Breaker", type="primary", key="run_cb_1b")
+    with cb_col2:
+        run_ingest_first_1b = st.checkbox("Run mock ingest first (populate NSE data)", value=True, key="ingest_first_1b")
+
+    if run_cb_btn:
+        if run_ingest_first_1b:
+            from findata.adapters.mock_adapter import MockAdapter
+            from findata.ingest.nse_eod import NSEEODIngestor
+            adapter = MockAdapter()
+            ingestor = NSEEODIngestor(adapter, store)
+            ingestor.ingest_date(cb_date, force=False)
+
+        feed_mgr_cb = FeedManager(cache_dir=DATA_DIR / "feeds", use_mock=True)
+        cb_runner = CircuitBreaker(store=store, feed_manager=feed_mgr_cb)
+        cb_result = cb_runner.run(cb_date)
+
+        # Decision banner
+        decision = cb_result.decision
+        if decision == "HALT":
+            st.error(f"🚨 CIRCUIT BREAKER HALT — {cb_result.to_dict()['fail_count']} critical failure(s). DO NOT PUBLISH.")
+        elif decision == "WARN":
+            st.warning(f"⚠️ WARN — {cb_result.to_dict()['warn_count']} warnings. Review before publishing.")
+        else:
+            st.success("✅ PASS — All feeds and datasets healthy. Pipeline can proceed.")
+
+        # Metrics row
+        d = cb_result.to_dict()
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Decision", decision)
+        m2.metric("Pass", d["pass_count"])
+        m3.metric("Warn", d["warn_count"])
+        m4.metric("Fail", d["fail_count"])
+
+        # Checks table
+        rows_cb = []
+        for c in cb_result.checks:
+            icon = {"PASS": "✅", "FAIL": "❌", "WARN": "⚠️"}.get(c["status"], "❓")
+            rows_cb.append({
+                "Check": c["name"],
+                "Status": f"{icon} {c['status']}",
+                "Critical": "🔴" if c.get("critical") else "⚪",
+                "Detail": c.get("detail", ""),
+            })
+        st.dataframe(pd.DataFrame(rows_cb), use_container_width=True, hide_index=True)
+
+# ── Phase 1B Tab 5: Prefect Schedule ────────────────────────────────────────
+with p1b_tab5:
+    st.markdown("#### Prefect Scheduling")
+    st.info("Flows are defined in `findata/flows/pipeline.py`. Run directly with `python -m findata.flows.pipeline --flow <name>` or deploy to Prefect Cloud.")
+
+    st.markdown("""
+**Three daily flows (IST):**
+
+| Flow | IST Time | UTC Cron | Purpose |
+|------|----------|----------|---------|
+| `evening_ingest` | ~6:00 PM | `30 12 * * 1-5` | NSE EOD data download + sanity check #1 |
+| `us_data_fetch` | ~2:30 AM | `0 21 * * 1-5` | US market close data (S&P, Nasdaq, VIX, ADRs, commodities) |
+| `morning_run` | ~8:10 AM | `40 2 * * 1-5` | Asia feeds + Gift Nifty + full circuit breaker (gate for publishing) |
+
+**Failure handling:**
+- Each task has 2–3 retries with exponential back-off (30s → 90s → 270s)
+- If circuit breaker **HALTs**: state file updated, alert logged, Prefect flow marked FAILED
+- All runs logged to `logs/flows.log` and the tamper-evident audit log
+- Alert email stub: set `ALERT_EMAIL` env var to activate
+
+**Deploy commands (after `pip install prefect`):**
+""")
+    st.code("""
+# Deploy all three flows
+prefect deploy findata/flows/pipeline.py:evening_ingest --cron "30 12 * * 1-5" --name evening-ingest
+prefect deploy findata/flows/pipeline.py:us_data_fetch  --cron "0 21 * * 1-5"  --name us-data-fetch
+prefect deploy findata/flows/pipeline.py:morning_run    --cron "40 2 * * 1-5"  --name morning-run
+
+# Or run directly (no Prefect server needed):
+python -m findata.flows.pipeline --flow evening_ingest --date 2026-12-08
+python -m findata.flows.pipeline --flow us_data_fetch  --date 2026-12-08
+python -m findata.flows.pipeline --flow morning_run    --date 2026-12-08 --live
+""", language="bash")
+
+    st.markdown("**Run a flow in-browser (mock mode):**")
+    flow_choice = st.selectbox("Select flow", ["evening_ingest", "us_data_fetch", "morning_run"], key="flow_choice_1b")
+    flow_date = st.date_input("Flow date", value=date.today(), key="flow_date_1b")
+
+    if st.button("▶ Run Flow (mock)", key="run_flow_btn_1b"):
+        import importlib
+        from findata.flows.pipeline import evening_ingest, us_data_fetch, morning_run
+
+        if flow_choice == "evening_ingest":
+            # Pre-populate NSE data for mock run
+            from findata.adapters.mock_adapter import MockAdapter
+            from findata.ingest.nse_eod import NSEEODIngestor
+            NSEEODIngestor(MockAdapter(), store).ingest_date(flow_date, force=False)
+            result = evening_ingest(trade_date=flow_date, use_mock=True)
+        elif flow_choice == "us_data_fetch":
+            result = us_data_fetch(trade_date=flow_date, use_mock=True)
+        else:
+            # Pre-populate NSE data
+            from findata.adapters.mock_adapter import MockAdapter
+            from findata.ingest.nse_eod import NSEEODIngestor
+            NSEEODIngestor(MockAdapter(), store).ingest_date(flow_date, force=False)
+            try:
+                result = morning_run(trade_date=flow_date, use_mock=True)
+            except RuntimeError as e:
+                st.error(f"Flow HALTED: {e}")
+                result = {"error": str(e)}
+
+        st.success("Flow completed.")
+        st.json(result if isinstance(result, dict) else {"result": str(result)})
+
