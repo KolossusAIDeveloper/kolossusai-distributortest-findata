@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+
+{% if kill_switch %}
+<div class="kill-switch-banner">🔴 DAY KILL SWITCH ACTIVE — All tips cancelled for {{ trade_date }}</div>
+{% endif %}
+
+<!-- Stage 1 Status Summary -->
+<div class="row" style="margin-bottom:16px;">
+  <div class="stat">
+    <div class="stat-label">Stage 1 Status</div>
+    <div class="stat-value" style="font-size:16px;">
+      {% if s1_status.status == "published" %}<span style="color:var(--green)">✅ Published</span>
+      {% elif s1_status.status == "awaiting_approval" %}<span style="color:var(--yellow)">⏳ Awaiting</span>
+      {% elif s1_status.status == "no_approval" %}<span style="color:var(--red)">❌ No approval</span>
+      {% else %}<span style="color:var(--muted)">— Not started</span>{% endif %}
+    </div>
+  </div>
+  <div class="stat">
+    <div class="stat-label">Candidates</div>
+    <div class="stat-value">{{ s1_status.candidates | length }}</div>
+  </div>
+  <div class="stat">
+    <div class="stat-label">Approved</div>
+    <div class="stat-value" style="color:var(--green)">{{ s1_status.candidates | selectattr("decision","equalto","approved") | list | length }}</div>
+  </div>
+  <div class="stat">
+    <div class="stat-label">Locked Tips</div>
+    <div class="stat-value" style="color:var(--blue)">{{ locked_tips | length }}</div>
+  </div>
+</div>
+
+<!-- Candidates Panel -->
+<div id="candidates-panel">
+  {% include "partials/candidates.html" %}
+</div>
+
+<!-- Publish Watchlist -->
+{% if s1_status.status == "awaiting_approval" %}
+<div class="card">
+  <div class="card-title">📢 Publish Stage 1 Watchlist</div>
+  <p style="color:var(--muted);margin-bottom:12px;font-size:13px;">
+    Publishes all approved stocks to the 8:45 AM watchlist. Fail-closed — requires at least one approval.
+  </p>
+  <form hx-post="/admin/publish" hx-target="#watchlist-status" hx-swap="innerHTML">
+    <button class="btn btn-green" type="submit">🚀 Publish Watchlist (Stage 1)</button>
+    <span class="htmx-indicator" style="margin-left:8px;color:var(--muted);">Publishing…</span>
+  </form>
+  <div id="watchlist-status" style="margin-top:12px;"></div>
+</div>
+{% endif %}
+
+<!-- Locked Tips + Emergency Cancel -->
+<div id="locked-tips-panel">
+  {% include "partials/locked_tips.html" %}
+</div>
+
+{% endblock %}

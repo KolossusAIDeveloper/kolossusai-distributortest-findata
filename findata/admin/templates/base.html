@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FinData Admin — {% block title %}Dashboard{% endblock %}</title>
+<script src="https://unpkg.com/htmx.org@1.9.10"></script>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#f1f5f9; --muted:#94a3b8;
+          --green:#22c55e; --red:#ef4444; --yellow:#eab308; --blue:#3b82f6; --orange:#f97316; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--text); font-family:system-ui,sans-serif; font-size:14px; }
+  .topbar { background:var(--card); border-bottom:1px solid var(--border); padding:12px 16px;
+            display:flex; justify-content:space-between; align-items:center; position:sticky; top:0; z-index:10; }
+  .topbar h1 { font-size:16px; font-weight:700; color:var(--blue); }
+  .topbar .meta { font-size:12px; color:var(--muted); }
+  .nav { display:flex; gap:8px; padding:12px 16px; border-bottom:1px solid var(--border); flex-wrap:wrap; }
+  .nav a { color:var(--muted); text-decoration:none; padding:6px 12px; border-radius:6px; border:1px solid var(--border); font-size:12px; }
+  .nav a:hover { background:var(--border); color:var(--text); }
+  .container { padding:16px; max-width:900px; margin:0 auto; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:16px; margin-bottom:12px; }
+  .card-title { font-weight:700; margin-bottom:12px; display:flex; align-items:center; gap:8px; }
+  .badge { font-size:11px; padding:2px 8px; border-radius:12px; font-weight:600; }
+  .badge-green { background:#15803d33; color:var(--green); border:1px solid #15803d55; }
+  .badge-red { background:#dc262633; color:var(--red); border:1px solid #dc262655; }
+  .badge-yellow { background:#a1620033; color:var(--yellow); border:1px solid #a1620055; }
+  .badge-blue { background:#1d4ed833; color:var(--blue); border:1px solid #1d4ed855; }
+  .btn { padding:8px 16px; border-radius:6px; border:none; cursor:pointer; font-size:13px; font-weight:600; transition:opacity 0.1s; }
+  .btn:hover { opacity:0.85; }
+  .btn-green { background:var(--green); color:#000; }
+  .btn-red { background:var(--red); color:#fff; }
+  .btn-yellow { background:var(--yellow); color:#000; }
+  .btn-ghost { background:transparent; color:var(--muted); border:1px solid var(--border); }
+  .btn-sm { padding:4px 10px; font-size:12px; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; }
+  .stat { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px 16px; flex:1; min-width:120px; }
+  .stat-label { font-size:11px; color:var(--muted); margin-bottom:4px; }
+  .stat-value { font-size:22px; font-weight:700; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th { text-align:left; padding:8px; border-bottom:1px solid var(--border); color:var(--muted); font-weight:600; font-size:11px; text-transform:uppercase; }
+  td { padding:8px; border-bottom:1px solid var(--border); vertical-align:middle; }
+  tr:last-child td { border-bottom:none; }
+  input[type=text], textarea { background:var(--bg); border:1px solid var(--border); color:var(--text); padding:6px 10px; border-radius:6px; font-size:13px; width:100%; }
+  .alert { padding:12px 16px; border-radius:8px; margin-bottom:12px; font-size:13px; }
+  .alert-red { background:#dc262622; border:1px solid var(--red); color:var(--red); }
+  .alert-green { background:#22c55e22; border:1px solid var(--green); color:var(--green); }
+  .alert-yellow { background:#eab30822; border:1px solid var(--yellow); color:var(--yellow); }
+  .kill-switch-banner { background:#dc262622; border:2px solid var(--red); border-radius:8px; padding:16px;
+                         text-align:center; font-weight:700; font-size:15px; color:var(--red); margin-bottom:16px; }
+  .paper-banner { background:#1d4ed822; border:1px solid var(--blue); border-radius:6px; padding:8px 12px;
+                  font-size:12px; color:var(--blue); text-align:center; margin-bottom:16px; }
+  .htmx-indicator { opacity:0; transition:opacity 200ms ease-in; }
+  .htmx-request .htmx-indicator { opacity:1; }
+  .htmx-request.htmx-indicator { opacity:1; }
+  @media(max-width:600px) { .container { padding:8px; } .row { flex-direction:column; } }
+</style>
+</head>
+<body>
+<div class="topbar">
+  <h1>⚡ FinData Admin</h1>
+  <div class="meta">{{ trade_date }} &nbsp;|&nbsp; {{ now }} &nbsp;|&nbsp; {{ analyst }}</div>
+</div>
+<nav class="nav">
+  <a href="/admin/">Dashboard</a>
+  <a href="/admin/scorecard">Scorecard</a>
+  <a href="/admin/audit">Audit Log</a>
+  <a href="/admin/api/status" target="_blank">API Status</a>
+</nav>
+<div class="container">
+  <div class="paper-banner">📋 Paper / Internal mode — Not investment advice. Intraday trading carries a high risk of loss.</div>
+  {% block content %}{% endblock %}
+</div>
+</body>
+</html>

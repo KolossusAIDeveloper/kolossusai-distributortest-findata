@@ -1,0 +1,10 @@
+{% if result.published %}
+<div class="alert alert-green">
+  ✅ Stage 1 watchlist published — {{ result.count }} stock(s) approved:
+  {% for w in result.watchlist %}<strong>{{ w.symbol }}</strong>{% if not loop.last %}, {% endif %}{% endfor %}
+</div>
+{% else %}
+<div class="alert alert-red">
+  ❌ {{ result.reason }} — Nothing published (fail-closed). At least one approval is required.
+</div>
+{% endif %}

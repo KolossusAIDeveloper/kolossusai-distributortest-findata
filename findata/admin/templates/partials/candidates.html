@@ -1,0 +1,63 @@
+<div class="card">
+  <div class="card-title">
+    🎯 Candidate Watchlist (Stage 1 Approval)
+    {% if s1_status.status == "published" %}
+      <span class="badge badge-green">Published</span>
+    {% elif s1_status.status == "awaiting_approval" %}
+      <span class="badge badge-yellow">Awaiting Approval</span>
+    {% endif %}
+  </div>
+
+  {% if not s1_status.candidates %}
+  <p style="color:var(--muted);font-size:13px;">No candidates generated yet. Run the 8:10 AM scoring pipeline to populate candidates.</p>
+  {% else %}
+  <table>
+    <thead>
+      <tr>
+        <th>Symbol</th><th>Bias</th><th>Confidence</th><th>Quality</th><th>Score</th><th>Reason</th><th>Decision</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for c in s1_status.candidates %}
+    <tr>
+      <td><strong>{{ c.symbol }}</strong></td>
+      <td>
+        {% if c.bias == "Bullish" %}<span style="color:var(--green)">▲ Bullish</span>
+        {% else %}<span style="color:var(--red)">▼ Bearish</span>{% endif %}
+      </td>
+      <td>
+        {% if c.confidence == "High confidence" %}<span class="badge badge-green">{{ c.confidence }}</span>
+        {% elif c.confidence == "Medium" %}<span class="badge badge-blue">{{ c.confidence }}</span>
+        {% else %}<span class="badge badge-yellow">{{ c.confidence }}</span>{% endif %}
+      </td>
+      <td>
+        {% if c.quality_status == "Pass" %}<span class="badge badge-green">Pass {{ c.quality_score }}</span>
+        {% elif c.quality_status == "Caution" %}<span class="badge badge-yellow">Caution {{ c.quality_score }}</span>
+        {% else %}<span class="badge badge-red">Block</span>{% endif %}
+      </td>
+      <td>{{ "%.2f"|format(c.composite_score) }}</td>
+      <td style="max-width:200px;font-size:12px;color:var(--muted);">{{ c.reason[:80] }}{% if c.reason|length > 80 %}…{% endif %}</td>
+      <td>
+        {% if c.decision == "approved" %}
+          <span class="badge badge-green">✅ Approved</span>
+        {% elif c.decision == "rejected" %}
+          <span class="badge badge-red">❌ Rejected</span>
+        {% else %}
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <form hx-post="/admin/approve/{{ c.symbol }}" hx-target="#candidates-panel" hx-swap="innerHTML">
+              <input type="hidden" name="notes" value="">
+              <button class="btn btn-green btn-sm" type="submit">✅ Approve</button>
+            </form>
+            <form hx-post="/admin/reject/{{ c.symbol }}" hx-target="#candidates-panel" hx-swap="innerHTML">
+              <input type="hidden" name="reason" value="analyst_rejected">
+              <button class="btn btn-red btn-sm" type="submit">❌ Reject</button>
+            </form>
+          </div>
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>

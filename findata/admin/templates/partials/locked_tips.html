@@ -1,0 +1,86 @@
+<div class="card">
+  <div class="card-title">
+    🔒 Locked Tips (Stage 2)
+    {% if day_cancelled is defined and day_cancelled %}
+      <span class="badge badge-red">🔴 DAY CANCELLED</span>
+    {% endif %}
+  </div>
+
+  {% if cancel_result is defined %}
+  <div class="alert alert-red" style="margin-bottom:12px;">
+    ⚠️ Emergency Cancel: {{ cancel_result.symbol if cancel_result.symbol is defined else "ALL TIPS" }}
+    — {{ cancel_result.reason }}
+  </div>
+  {% endif %}
+
+  {% if not locked_tips %}
+  <p style="color:var(--muted);font-size:13px;">No locked tips yet. Stage 2 auto-publishes at ~9:09–9:11 AM.</p>
+  {% else %}
+  <table>
+    <thead>
+      <tr><th>Symbol</th><th>Status</th><th>Entry</th><th>SL</th><th>T1</th><th>T2</th><th>R:R</th><th>Emergency Cancel</th></tr>
+    </thead>
+    <tbody>
+    {% for tip in locked_tips %}
+    <tr>
+      <td><strong>{{ tip.symbol }}</strong></td>
+      <td>
+        {% set s = tip.status %}
+        {% if s == "Confirmed" %}<span class="badge badge-green">{{ s }}</span>
+        {% elif s == "Emergency cancelled" %}<span class="badge badge-red">{{ s }}</span>
+        {% elif s == "Cancelled at pre-open" %}<span class="badge badge-yellow">{{ s }}</span>
+        {% else %}<span class="badge badge-blue">{{ s }}</span>{% endif %}
+      </td>
+      <td>{% if tip.entry %}₹{{ "%.2f"|format(tip.entry) }}{% else %}—{% endif %}</td>
+      <td>{% if tip.stop_loss %}<span style="color:var(--red)">₹{{ "%.2f"|format(tip.stop_loss) }}</span>{% else %}—{% endif %}</td>
+      <td>{% if tip.target1 %}<span style="color:var(--green)">₹{{ "%.2f"|format(tip.target1) }}</span>{% else %}—{% endif %}</td>
+      <td>{% if tip.target2 %}<span style="color:var(--green)">₹{{ "%.2f"|format(tip.target2) }}</span>{% else %}—{% endif %}</td>
+      <td>{% if tip.rr_ratio %}{{ "%.1f"|format(tip.rr_ratio) }}x{% else %}—{% endif %}</td>
+      <td>
+        {% if tip.status == "Confirmed" %}
+        <form hx-post="/admin/cancel/{{ tip.symbol }}" hx-target="#locked-tips-panel" hx-swap="innerHTML"
+              onsubmit="return confirm('Emergency Cancel {{ tip.symbol }}? This action is logged and permanent.')">
+          <input type="hidden" name="reason" value="analyst_emergency_cancel">
+          <button class="btn btn-red btn-sm" type="submit">🚨 Cancel</button>
+        </form>
+        {% else %}
+        <span style="color:var(--muted);font-size:12px;">—</span>
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+
+  <div style="margin-top:16px;border-top:1px solid var(--border);padding-top:12px;">
+    <form hx-post="/admin/cancel_day" hx-target="#locked-tips-panel" hx-swap="innerHTML"
+          onsubmit="return confirm('DAY KILL SWITCH: Cancel ALL remaining tips for today? This action is permanent and logged.')">
+      <input type="hidden" name="reason" value="analyst_day_kill_switch">
+      <button class="btn btn-red" type="submit" style="font-size:13px;">
+        🔴 DAY KILL SWITCH — Cancel All Remaining Tips
+      </button>
+    </form>
+  </div>
+  {% endif %}
+</div>
+
+{% if s1_status is defined and s1_status.watchlist %}
+<div class="card">
+  <div class="card-title">📋 Stage 1 Watchlist (Pre-levels)</div>
+  <table>
+    <thead><tr><th>Symbol</th><th>Bias</th><th>Confidence</th><th>Quality</th><th>Reason</th><th>Next Event</th></tr></thead>
+    <tbody>
+    {% for w in s1_status.watchlist %}
+    <tr>
+      <td><strong>{{ w.symbol }}</strong></td>
+      <td>{% if w.bias == "Bullish" %}<span style="color:var(--green)">▲</span>{% else %}<span style="color:var(--red)">▼</span>{% endif %} {{ w.bias }}</td>
+      <td><span class="badge badge-blue">{{ w.confidence }}</span></td>
+      <td>{% if w.quality_status == "Pass" %}<span class="badge badge-green">Pass</span>{% else %}<span class="badge badge-yellow">{{ w.quality_status }}</span>{% endif %}</td>
+      <td style="font-size:12px;color:var(--muted);">{{ w.reason[:60] }}{% if w.reason|length > 60 %}…{% endif %}</td>
+      <td style="font-size:12px;">{{ w.next_event }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}

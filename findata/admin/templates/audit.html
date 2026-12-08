@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Audit Log{% endblock %}
+{% block content %}
+<h2 style="margin-bottom:16px;font-size:16px;">🔗 Tamper-Evident Audit Log</h2>
+
+<div class="card" style="margin-bottom:16px;">
+  <div class="card-title">Hash Chain Verification</div>
+  {% if verify.valid %}
+  <div class="alert alert-green">✅ Chain intact — {{ verify.total_records }} records verified</div>
+  {% else %}
+  <div class="alert alert-red">
+    ❌ Chain broken at seq {{ verify.broken_at_seq }} — {{ verify.errors | length }} error(s)
+    {% for e in verify.errors %}
+    <div style="margin-top:4px;font-size:12px;">• {{ e.error }}</div>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>
+
+<div class="card">
+  <div class="card-title">Recent Events (last 50, newest first)</div>
+  {% if not records %}
+  <p style="color:var(--muted);font-size:13px;">No audit records yet.</p>
+  {% else %}
+  <table>
+    <thead><tr><th>#</th><th>Timestamp</th><th>Event</th><th>Details</th><th>Hash (first 12)</th></tr></thead>
+    <tbody>
+    {% for r in records %}
+    <tr>
+      <td style="color:var(--muted);font-size:11px;">{{ r.seq }}</td>
+      <td style="font-size:11px;color:var(--muted);white-space:nowrap;">{{ r.timestamp[:19] }}</td>
+      <td>
+        {% set ev = r.event %}
+        {% if "cancel" in ev %}<span class="badge badge-red">{{ ev }}</span>
+        {% elif "published" in ev %}<span class="badge badge-green">{{ ev }}</span>
+        {% elif "approved" in ev %}<span class="badge badge-green">{{ ev }}</span>
+        {% elif "rejected" in ev %}<span class="badge badge-yellow">{{ ev }}</span>
+        {% else %}<span class="badge badge-blue">{{ ev }}</span>{% endif %}
+      </td>
+      <td style="font-size:12px;color:var(--muted);">
+        {% if r.symbol is defined %}{{ r.symbol }}{% endif %}
+        {% if r.symbols is defined %}{{ r.symbols | join(", ") }}{% endif %}
+        {% if r.analyst_id is defined %} · {{ r.analyst_id }}{% endif %}
+        {% if r.reason is defined %} · {{ r.reason[:40] }}{% endif %}
+      </td>
+      <td style="font-family:monospace;font-size:11px;color:var(--muted);">{{ r.hash[:12] if r.hash else "—" }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+{% endblock %}
