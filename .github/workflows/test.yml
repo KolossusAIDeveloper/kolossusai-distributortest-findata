@@ -1,9 +1,7 @@
 name: Tests
-
 on: [push]
-
 jobs:
-  backend:
+  python-backend:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -11,5 +9,14 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt
-      - run: pip install pytest
-      - run: python -m pytest tests/ -q --tb=short
+      - run: python -m pytest tests/ -v --tb=short
+  react-frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: cd phase7_app && npm install
+      - run: cd phase7_app && node tests/run_tests.mjs
+      - run: cd phase7_app && npm run build

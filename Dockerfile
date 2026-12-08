@@ -1,23 +1,14 @@
-FROM python:3.12-slim
-
+FROM node:20-alpine AS build
 WORKDIR /app
+COPY phase7_app/package.json ./
+RUN npm install
+COPY phase7_app/ .
+RUN npm run build
 
-RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
-
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-COPY . .
-
-RUN mkdir -p /tmp/findata_demo/data /tmp/findata_demo/state /tmp/findata_demo/logs
-
-EXPOSE 8501
-
-HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=3 \
-    CMD curl --fail http://localhost:8501/_stcore/health || exit 1
-
-CMD ["streamlit", "run", "app.py", \
-     "--server.port=8501", \
-     "--server.address=0.0.0.0", \
-     "--server.headless=true", \
-     "--browser.gatherUsageStats=false"]
+FROM nginx:alpine
+COPY --from=build /app/dist /usr/share/nginx/html
+COPY phase7_app/nginx.conf /etc/nginx/conf.d/default.conf
+EXPOSE 80
+HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=3 \
+    CMD wget -qO- http://localhost:80/ || exit 1
+CMD ["nginx", "-g", "daemon off;"]
