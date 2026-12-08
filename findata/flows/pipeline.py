@@ -188,22 +188,49 @@ def us_data_fetch(trade_date: Optional[date] = None, use_mock: bool = True):
     return result
 
 
-@flow(name="morning_run", description="8:10 AM IST: Asia feeds + full circuit breaker")
+@task(retries=2, retry_delay_seconds=[30, 90], name="fetch_and_tag_announcements")
+def fetch_and_tag_announcements(trade_date: date, force_refetch: bool = False) -> dict:
+    """
+    Fetch NSE/BSE corporate announcements for trade_date, run the deterministic
+    event tagger over each one, and persist tagged results to the daily state file.
+
+    NSE primary → BSE fallback. Stale-data flag raised if both are unavailable.
+    """
+    from findata.feeds.announcements_pipeline import run_announcements_pipeline
+    result = run_announcements_pipeline(for_date=trade_date, force_refetch=force_refetch)
+    stale = "[STALE]" if result["stale_data"] else ""
+    logger.info(
+        f"Announcements for {trade_date}: {result['total_fetched']} fetched, "
+        f"{result['total_tagged']} tagged, {len(result['vetoed_symbols'])} vetoed {stale}"
+    )
+    # Return a serialisable summary (strip full tagged list to keep flow state small)
+    return {
+        "date": result["date"],
+        "total_fetched": result["total_fetched"],
+        "total_tagged": result["total_tagged"],
+        "vetoed_symbols": result["vetoed_symbols"],
+        "stale_data": result["stale_data"],
+    }
+
+
+@flow(name="morning_run", description="8:10 AM IST: Asia feeds + announcements + full circuit breaker")
 def morning_run(trade_date: Optional[date] = None, use_mock: bool = True):
     """
     Scheduled: every weekday at ~8:10 AM IST (02:40 UTC).
     Prefect cron: "40 2 * * 1-5"
 
     This is the GATE: if circuit breaker HALTs, nothing is published today.
+    Also runs the NSE/BSE announcements fetch + event tagging pipeline.
     """
     td = trade_date or date.today()
     logger.info(f"=== morning_run for {td} (mock={use_mock}) ===")
 
     asia_result = fetch_asia_markets(td, use_mock=use_mock)
+    ann_result = fetch_and_tag_announcements(td)
     cb_result = run_circuit_breaker(td, use_mock=use_mock)
 
     logger.info(f"=== morning_run COMPLETE for {td} — gate: {cb_result['decision']} ===")
-    return {"asia": asia_result, "circuit_breaker": cb_result}
+    return {"asia": asia_result, "announcements": ann_result, "circuit_breaker": cb_result}
 
 
 # ── Utility to run as a live NSE adapter in future ──────────────────────────
@@ -226,12 +253,12 @@ if __name__ == "__main__":
     td = date.fromisoformat(args.date) if args.date else date.today()
     use_mock = not args.live
 
-    flows = {
+    flows_map = {
         "evening_ingest": evening_ingest,
         "us_data_fetch": us_data_fetch,
         "morning_run": morning_run,
     }
-    result = flows[args.flow](trade_date=td, use_mock=use_mock)
+    result = flows_map[args.flow](trade_date=td, use_mock=use_mock)
     print(json.dumps(result, default=str, indent=2))
 
 import json  # noqa: E402
