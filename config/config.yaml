@@ -1,0 +1,68 @@
+app:
+  name: FinData
+  version: "1.0.0-phase1a"
+  mode: INTERNAL_PAPER  # INTERNAL_PAPER | LIVE (never change without SEBI RA)
+  disclaimer: "Paper / Internal mode. Not investment advice."
+  risk_warning: "Intraday trading carries a high risk of loss."
+
+storage:
+  base_dir: data
+  state_dir: state
+  audit_log: logs/audit.jsonl
+  parquet_compression: snappy
+
+universe:
+  min_avg_daily_turnover_cr: 50  # INR crores, 20-day average
+  max_overnight_move_pct: 4.0    # skip stocks that moved > this % overnight
+  max_tips_per_day: 8
+
+costs:
+  brokerage_pct: 0.03          # 0.03% each side (discount broker)
+  stt_delivery_pct: 0.1        # STT on sell side for delivery
+  stt_intraday_pct: 0.025      # STT on sell side for intraday
+  exchange_txn_charge_pct: 0.00345
+  gst_on_brokerage_pct: 18.0
+  stamp_duty_buy_pct: 0.003    # on buy side
+  sebi_turnover_fee_pct: 0.0001
+  slippage_tier1_pct: 0.05     # liquid stocks
+  slippage_tier2_pct: 0.10
+  slippage_tier3_pct: 0.15
+
+risk:
+  capital_per_trade_risk_pct: 1.0   # risk 0.5-1% of capital
+  max_daily_loss_pct: 2.0
+  max_losing_tips_before_pause: 2
+  min_risk_reward: 2.0
+  entry_trigger_start_time: "09:30"
+  tip_expiry_time: "11:00"
+  squareoff_time: "15:15"
+
+pipeline:
+  evening_ingest_window: ["18:00", "20:00"]
+  morning_circuit_breaker: "08:10"
+  scoring_window: ["08:10", "08:30"]
+  analyst_approval_window: ["08:30", "08:45"]
+  watchlist_publish_time: "08:45"
+  preopen_iep_time: "09:09"
+  levels_publish_time: "09:11"
+  market_open: "09:15"
+  market_close: "15:30"
+
+quality_gate:
+  pass_threshold: 70
+  caution_threshold: 40
+  promoter_pledge_max_pct: 50
+  interest_coverage_min: 2.0
+
+scoring_weights:
+  news_events: 0.25
+  us_global: 0.20
+  fii_dii_derivatives: 0.25
+  technicals: 0.30
+
+data_sources:
+  nse_bhavcopy_url: "https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{date}.csv"
+  nse_fo_bhavcopy_url: "https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{date}_F_0000.csv"
+  nse_fii_dii_url: "https://www.nseindia.com/api/fiidiiTradeReact"
+  fallback_enabled: true
+  stale_hours_threshold: 24
