@@ -93,10 +93,39 @@ def fetch_announcements(for_date: Optional[date] = None) -> list[dict]:
                     existing_ids.add(rec["announcement_id"])
             logger.info("BSE fallback: %d new announcements for %s", len(new_records), for_date)
         else:
-            logger.error("Both NSE and BSE feeds failed for %s — serving cache only", for_date)
-            for rec in existing:
-                rec["stale_data"] = True
-            return existing
+            # ── nse-bse-api third fallback ───────────────────────────────────
+            logger.warning("BSE feed unavailable — trying nse-bse-api fallback")
+            try:
+                from findata.feeds.nse_bse_api import get_adapter as _nba
+                _adapter = _nba()
+                if _adapter.is_available():
+                    nba_result = _adapter.get_announcements()
+                    if nba_result["ok"] and nba_result["data"]:
+                        raw_list = nba_result["data"]
+                        if isinstance(raw_list, dict):
+                            raw_list = raw_list.get("data", [raw_list])
+                        for item in (raw_list or []):
+                            rec = _normalise_nse(item, for_date)
+                            if rec and rec["announcement_id"] not in existing_ids:
+                                rec["source"] = "nse_bse_api"
+                                new_records.append(rec)
+                                existing_ids.add(rec["announcement_id"])
+                        if new_records:
+                            logger.info(
+                                "nse-bse-api fallback: %d new announcements for %s",
+                                len(new_records), for_date,
+                            )
+            except Exception as e:
+                logger.warning("nse-bse-api fallback error: %s", e)
+
+            if not new_records:
+                logger.error(
+                    "All 3 feeds failed for %s (NSE, BSE, nse-bse-api) — serving cache only",
+                    for_date,
+                )
+                for rec in existing:
+                    rec["stale_data"] = True
+                return existing
 
     # ── Append new records to cache ──────────────────────────────────────────
     if new_records:

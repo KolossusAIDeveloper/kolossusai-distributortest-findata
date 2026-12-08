@@ -202,7 +202,8 @@ class DhanBrokerAdapter(BaseBrokerAdapter):
             data = resp.get("data", {}).get("NSE_EQ", {})
         except Exception as exc:
             logger.error("DhanBrokerAdapter.get_preopen_quotes error: %s", exc)
-            return self._invalid_preopen(symbols)
+            # nse-bse-api fallback for pre-open quotes
+            return self._preopen_via_nse_bse_api(symbols)
 
         sid_to_sym = {v: k for k, v in securities.items()}
         ts = datetime.now(timezone.utc).isoformat()
@@ -229,7 +230,71 @@ class DhanBrokerAdapter(BaseBrokerAdapter):
                 source="dhan",
                 valid=valid,
             )
+
+        # For any symbol that Dhan returned invalid/zero IEP, try nse-bse-api
+        invalid_syms = [s for s, q in result.items() if not q.valid]
+        if invalid_syms:
+            fallback = self._preopen_via_nse_bse_api(invalid_syms)
+            for sym, pq in fallback.items():
+                if pq.valid:
+                    result[sym] = pq
+
         return result
+
+    def _preopen_via_nse_bse_api(self, symbols: List[str]) -> Dict[str, "PreOpenQuote"]:
+        """
+        Fallback: fetch pre-open IEP from nse-bse-api service.
+        Returns PreOpenQuote with valid=False if service unavailable.
+        """
+        try:
+            from findata.feeds.nse_bse_api import get_adapter as _nba
+            _adapter = _nba()
+            if not _adapter.is_available():
+                logger.warning("DhanBrokerAdapter: nse-bse-api service not available for preopen fallback")
+                return self._invalid_preopen(symbols)
+
+            ts = datetime.now(timezone.utc).isoformat()
+            result: Dict[str, PreOpenQuote] = {}
+
+            for sym in symbols:
+                try:
+                    nbr = _adapter.get_preopen(sym)
+                    if not nbr["ok"] or not nbr["data"]:
+                        result[sym] = self._make_invalid_preopen(sym)
+                        continue
+                    raw = nbr["data"]
+                    # nse-bse-api preOpen response has 'data' list with IEP per security
+                    items = raw.get("data", []) if isinstance(raw, dict) else []
+                    matched = next(
+                        (i for i in items if str(i.get("metadata", {}).get("symbol", "")) == sym),
+                        None,
+                    )
+                    if matched:
+                        iep = matched.get("IEP") or matched.get("iep")
+                        try:
+                            iep = float(iep) if iep else None
+                        except (TypeError, ValueError):
+                            iep = None
+                        result[sym] = PreOpenQuote(
+                            symbol=sym,
+                            iep=iep,
+                            iep_volume=int(matched.get("totalTradedVolume", 0)),
+                            total_buy_qty=0,
+                            total_sell_qty=0,
+                            timestamp=ts,
+                            source="nse_bse_api",
+                            valid=iep is not None and iep > 0,
+                        )
+                    else:
+                        result[sym] = self._make_invalid_preopen(sym)
+                except Exception as e:
+                    logger.warning("nse-bse-api preopen fallback error for %s: %s", sym, e)
+                    result[sym] = self._make_invalid_preopen(sym)
+
+            return result
+        except Exception as e:
+            logger.warning("nse-bse-api preopen fallback init error: %s", e)
+            return self._invalid_preopen(symbols)
 
     def get_intraday_candles(
         self,
@@ -441,11 +506,12 @@ class DhanBrokerAdapter(BaseBrokerAdapter):
 
     def _invalid_preopen(self, symbols: List[str]) -> Dict[str, PreOpenQuote]:
         ts = datetime.now(timezone.utc).isoformat()
-        return {
-            sym: PreOpenQuote(
-                symbol=sym, iep=None, iep_volume=None,
-                total_buy_qty=None, total_sell_qty=None,
-                timestamp=ts, source="dhan", valid=False,
-            )
-            for sym in symbols
-        }
+        return {sym: self._make_invalid_preopen(sym) for sym in symbols}
+
+    def _make_invalid_preopen(self, symbol: str) -> "PreOpenQuote":
+        return PreOpenQuote(
+            symbol=symbol, iep=None, iep_volume=None,
+            total_buy_qty=None, total_sell_qty=None,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            source="dhan", valid=False,
+        )
