@@ -192,12 +192,16 @@ def us_data_fetch(trade_date: Optional[date] = None, use_mock: bool = True):
 def fetch_and_tag_announcements(trade_date: date, force_refetch: bool = False) -> dict:
     """
     Fetch NSE/BSE corporate announcements for trade_date, run the deterministic
-    event tagger over each one, and persist tagged results to the daily state file.
+    event tagger over each one, and persist tagged results + news veto list to
+    the daily state file via VetoFeeder.
 
     NSE primary → BSE fallback. Stale-data flag raised if both are unavailable.
+    Vetoed symbols are written under `news_vetoed_symbols` and merged into the
+    master `vetoed_symbols` key so the scoring engine excludes them automatically.
     """
-    from findata.feeds.announcements_pipeline import run_announcements_pipeline
-    result = run_announcements_pipeline(for_date=trade_date, force_refetch=force_refetch)
+    from findata.news.veto_feeder import VetoFeeder
+    feeder = VetoFeeder(state_dir="state", announcements_dir="data/announcements")
+    result = feeder.run(trade_date=trade_date, force_refetch=force_refetch)
     stale = "[STALE]" if result["stale_data"] else ""
     logger.info(
         f"Announcements for {trade_date}: {result['total_fetched']} fetched, "
