@@ -305,16 +305,14 @@ def lock_levels(trade_date: date, use_mock: bool = False) -> dict:
 
     locked_tips = []
     csv_path = _shadow_csv_path(trade_date)
-    csv_exists = csv_path.exists()
     shadow_rows = []
 
-    with open(csv_path, "a", newline="") as csvfile:
+    with open(csv_path, "w", newline="") as csvfile:
         writer = csv.DictWriter(csvfile, fieldnames=[
             "date", "symbol", "iep_proxy", "open_915", "gap_pct",
             "entry", "sl", "t1", "t2", "rr", "levels_source",
         ])
-        if not csv_exists:
-            writer.writeheader()
+        writer.writeheader()
 
         for item in watchlist:
             sym = item["symbol"]
