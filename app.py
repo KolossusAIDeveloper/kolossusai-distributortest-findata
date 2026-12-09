@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
-# st.components.v1.html removed in Streamlit 1.42+; use st.html() instead
+import streamlit.components.v1 as components
 
 # ─── Page config ────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -67,7 +67,7 @@ _THEME_JS = f"""
 }})();
 </script>
 """
-st.html(_THEME_JS)
+components.html(_THEME_JS, height=0)
 
 # Theme state
 if "theme" not in st.session_state:
@@ -163,8 +163,9 @@ with col_theme:
     if st.button(theme_label, key="theme_toggle"):
         new_theme = "light" if st.session_state["theme"] == "dark" else "dark"
         st.session_state["theme"] = new_theme
-        st.html(
-            f"<script>window._findata_setTheme && window._findata_setTheme('{new_theme}');</script>"
+        components.html(
+            f"<script>window._findata_setTheme && window._findata_setTheme('{new_theme}');</script>",
+            height=0,
         )
 
 # Compliance banners
