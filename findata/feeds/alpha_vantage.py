@@ -102,8 +102,11 @@ class AlphaVantageAdapter:
             import tempfile
             self.cache_dir = Path(tempfile.gettempdir()) / "findata_av_cache"
             self.cache_dir.mkdir(parents=True, exist_ok=True)
+        # Use env var first; fall back to the free-tier key only if env var is explicitly absent
+        _env_key = os.environ.get("ALPHA_VANTAGE_KEY", "").strip()
         _default_key = "A4QHBD0U1QU4053H"
-        self.api_key: Optional[str] = (os.environ.get("ALPHA_VANTAGE_KEY", "").strip() or _default_key) or None
+        self.api_key: Optional[str] = _env_key or _default_key or None
+        self._using_default_key: bool = not bool(_env_key)
         self._request_count_file = self.cache_dir / "daily_request_count.json"
         self._last_request_ts: float = 0.0
 
