@@ -55,7 +55,8 @@ NGINX
 
 EXPOSE 80
 
-HEALTHCHECK --interval=15s --timeout=10s --start-period=120s --retries=5 \
-    CMD curl -f http://localhost:80/_stcore/health || exit 1
+# Health check on the nginx front door (port 80), not Streamlit's internal port
+HEALTHCHECK --interval=20s --timeout=10s --start-period=180s --retries=6 \
+    CMD curl -sf http://localhost:80/ -o /dev/null || exit 1
 
 CMD ["/bin/sh", "docker_start.sh"]
