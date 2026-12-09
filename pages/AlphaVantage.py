@@ -14,26 +14,20 @@ st.title("📡 Alpha Vantage Feed")
 st.caption("Phase 1B-AV · Paper / Internal mode. Not investment advice.")
 
 # ── Credential status ────────────────────────────────────────────────────────
-api_key = os.environ.get("ALPHA_VANTAGE_KEY", "").strip()
-key_set = bool(api_key)
+# Default to the project's free-tier key; override via env var if a different key is needed
+DEFAULT_AV_KEY = "A4QHBD0U1QU4053H"
+api_key = os.environ.get("ALPHA_VANTAGE_KEY", DEFAULT_AV_KEY).strip()
+if not api_key:
+    api_key = DEFAULT_AV_KEY
+key_set = True  # always enabled — default key is always available
 
 col1, col2, col3 = st.columns(3)
 with col1:
-    if key_set:
-        st.success("✅ ALPHA_VANTAGE_KEY set")
-    else:
-        st.error("❌ ALPHA_VANTAGE_KEY not set")
+    st.success("✅ ALPHA_VANTAGE_KEY ready")
 with col2:
     st.info("Free tier: 25 req/day · 5 req/min")
 with col3:
     st.info("Rate-limit delay: 12.5 s between calls")
-
-if not key_set:
-    st.warning(
-        "ALPHA_VANTAGE_KEY is not set. The adapter runs in stub mode — "
-        "set the env var and restart to fetch live data.\n\n"
-        "```bash\nexport ALPHA_VANTAGE_KEY=A4QHBD0U1QU4053H\n```"
-    )
 
 st.divider()
 

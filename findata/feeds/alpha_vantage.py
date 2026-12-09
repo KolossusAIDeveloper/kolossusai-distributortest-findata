@@ -97,7 +97,8 @@ class AlphaVantageAdapter:
     def __init__(self, cache_dir: Path):
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.api_key: Optional[str] = os.environ.get("ALPHA_VANTAGE_KEY", "").strip() or None
+        _default_key = "A4QHBD0U1QU4053H"
+        self.api_key: Optional[str] = (os.environ.get("ALPHA_VANTAGE_KEY", "").strip() or _default_key) or None
         self._request_count_file = self.cache_dir / "daily_request_count.json"
         self._last_request_ts: float = 0.0
 
