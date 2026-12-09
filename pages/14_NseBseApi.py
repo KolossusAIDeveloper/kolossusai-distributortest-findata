@@ -16,18 +16,54 @@ st.info(
     icon="🔒",
 )
 
+# ── Lazy adapter init (never at module level) ──────────────────────────────────
+@st.cache_resource(show_spinner=False)
+def _get_adapter():
+    """Instantiate once per server session — not at module import time."""
+    try:
+        from findata.feeds.nse_bse_api import NseBseApiAdapter
+        return NseBseApiAdapter(), None
+    except Exception as e:
+        return None, str(e)
+
+@st.cache_resource(show_spinner=False)
+def _get_symbol_map():
+    try:
+        from findata.feeds.nse_bse_api import NSE_TO_BSE_SCRIPCODE
+        return NSE_TO_BSE_SCRIPCODE
+    except Exception:
+        return {}
+
+adapter, init_error = _get_adapter()
+NSE_TO_BSE_SCRIPCODE = _get_symbol_map()
+
+if init_error:
+    st.error(f"Failed to load nse-bse-api adapter: {init_error}")
+    st.stop()
+
 # ── Service status ─────────────────────────────────────────────────────────────
 st.header("Service Status")
 
 base_url = os.environ.get("NSE_BSE_API_URL", "http://localhost:3100")
-st.code(f"NSE_BSE_API_URL = {base_url}", language="bash")
+st.code(f"NSE_BSE_URL = {base_url}", language="bash")
 
-from findata.feeds.nse_bse_api import NseBseApiAdapter, NSE_TO_BSE_SCRIPCODE
-adapter = NseBseApiAdapter()
-available = adapter.is_available()
+# Health check button — not automatic on load, to avoid blocking the page
+col_status, col_btn = st.columns([3, 1])
+with col_btn:
+    check_health = st.button("🔄 Check Health", use_container_width=True)
+
+if check_health or "nse_bse_available" not in st.session_state:
+    with st.spinner("Checking service…"):
+        try:
+            available = adapter.is_available()
+        except Exception:
+            available = False
+    st.session_state["nse_bse_available"] = available
+
+available = st.session_state.get("nse_bse_available", False)
 
 col1, col2, col3 = st.columns(3)
-col1.metric("Service", "🟢 Online" if available else "🔴 Offline", delta=base_url)
+col1.metric("Service", "🟢 Online" if available else "🔴 Offline")
 col2.metric("Mode", "Live" if available else "Stub fallback")
 col3.metric("Source", "nse-bse-api (npm)")
 
@@ -63,9 +99,12 @@ with tabs[0]:
     sym = st.selectbox("Symbol", SYMBOLS, key="nse_q_sym")
     if st.button("Fetch NSE Quote", disabled=not available):
         with st.spinner("Fetching…"):
-            result = adapter.get_quote(sym)
-        if result["ok"] and result["data"]:
-            st.success(f"Source: {result['source']}")
+            try:
+                result = adapter.get_quote(sym)
+            except Exception as e:
+                result = {"ok": False, "error": str(e), "data": None}
+        if result.get("ok") and result.get("data"):
+            st.success(f"Source: {result.get('source', 'nse_bse_api')}")
             st.json(result["data"])
         else:
             st.error(f"Error: {result.get('error', 'Unknown')}")
@@ -79,9 +118,12 @@ with tabs[1]:
     key = st.selectbox("Pre-open key", ["NIFTY", "BANKNIFTY", "FO"] + SYMBOLS, key="preopen_key")
     if st.button("Fetch Pre-Open", disabled=not available):
         with st.spinner("Fetching…"):
-            result = adapter.get_preopen(key)
-        if result["ok"] and result["data"]:
-            st.success(f"Source: {result['source']}")
+            try:
+                result = adapter.get_preopen(key)
+            except Exception as e:
+                result = {"ok": False, "error": str(e), "data": None}
+        if result.get("ok") and result.get("data"):
+            st.success(f"Source: {result.get('source', 'nse_bse_api')}")
             raw = result["data"]
             if isinstance(raw, dict) and "data" in raw:
                 items = raw["data"][:10]
@@ -96,9 +138,12 @@ with tabs[2]:
     sym2 = st.selectbox("Symbol (blank = all)", [""] + SYMBOLS, key="ann_sym")
     if st.button("Fetch Announcements", disabled=not available):
         with st.spinner("Fetching…"):
-            result = adapter.get_announcements(sym2 or None)
-        if result["ok"] and result["data"]:
-            st.success(f"Source: {result['source']}")
+            try:
+                result = adapter.get_announcements(sym2 or None)
+            except Exception as e:
+                result = {"ok": False, "error": str(e), "data": None}
+        if result.get("ok") and result.get("data"):
+            st.success(f"Source: {result.get('source', 'nse_bse_api')}")
             data = result["data"]
             if isinstance(data, list):
                 st.write(f"{len(data)} announcements")
@@ -113,21 +158,28 @@ with tabs[3]:
     sym3 = st.selectbox("Symbol", SYMBOLS, key="ca_sym")
     if st.button("Fetch Corporate Actions", disabled=not available):
         with st.spinner("Fetching…"):
-            result = adapter.get_corporate_actions(sym3)
-        if result["ok"] and result["data"]:
-            st.success(f"Source: {result['source']}")
+            try:
+                result = adapter.get_corporate_actions(sym3)
+            except Exception as e:
+                result = {"ok": False, "error": str(e), "data": None}
+        if result.get("ok") and result.get("data"):
+            st.success(f"Source: {result.get('source', 'nse_bse_api')}")
             st.json(result["data"])
         else:
             st.error(f"Error: {result.get('error', 'Unknown')}")
 
 with tabs[4]:
     st.subheader("BSE Quote (by NSE symbol)")
-    sym4 = st.selectbox("Symbol", list(NSE_TO_BSE_SCRIPCODE.keys())[:10], key="bse_sym")
+    bse_symbols = list(NSE_TO_BSE_SCRIPCODE.keys())[:10] if NSE_TO_BSE_SCRIPCODE else SYMBOLS[:10]
+    sym4 = st.selectbox("Symbol", bse_symbols, key="bse_sym")
     if st.button("Fetch BSE Quote", disabled=not available):
         with st.spinner("Fetching…"):
-            result = adapter.get_bse_quote_by_symbol(sym4)
-        if result["ok"] and result["data"]:
-            st.success(f"Source: {result['source']}")
+            try:
+                result = adapter.get_bse_quote_by_symbol(sym4)
+            except Exception as e:
+                result = {"ok": False, "error": str(e), "data": None}
+        if result.get("ok") and result.get("data"):
+            st.success(f"Source: {result.get('source', 'nse_bse_api')}")
             st.json(result["data"])
         else:
             st.error(f"Error: {result.get('error', 'Unknown')}")
@@ -142,7 +194,7 @@ The service runs as a **Node.js sidecar** inside the Docker container, started b
 ```bash
 # entrypoint.sh (runs at container startup)
 cd /app/nse_bse_service && npm install && node index.js &
-sleep 5   # wait for Node to start
+sleep 2   # wait for Node to start
 exec streamlit run app.py ...
 ```
 
