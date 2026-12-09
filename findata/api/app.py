@@ -40,6 +40,20 @@ logger = logging.getLogger(__name__)
 # App setup
 # ---------------------------------------------------------------------------
 
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def _lifespan(application: FastAPI):
+    """Start the in-process pipeline scheduler on FastAPI startup."""
+    try:
+        from findata.scheduler import start_scheduler
+        start_scheduler()
+    except Exception as exc:
+        logger.warning("Pipeline scheduler failed to start: %s", exc)
+    yield
+
+
 app = FastAPI(
     title="FinData API",
     version="1.0.0",
@@ -47,6 +61,7 @@ app = FastAPI(
     docs_url="/api/docs",
     redoc_url="/api/redoc",
     openapi_url="/api/openapi.json",
+    lifespan=_lifespan,
 )
 
 app.add_middleware(
@@ -616,3 +631,44 @@ def market_snapshot():
         last_updated=last_updated,
         data_status=data_status,
     )
+
+
+# ---------------------------------------------------------------------------
+# Scheduler status endpoint
+# ---------------------------------------------------------------------------
+
+@app.get("/api/scheduler/status")
+async def scheduler_status():
+    """Return the current state file for today and next scheduled run times."""
+    from pathlib import Path as _Path
+    import json as _json
+
+    today = date.today()
+    state_path = _Path("state") / f"{today.isoformat()}.json"
+    state_exists = state_path.exists()
+    state_mtime = None
+    tip_count = 0
+
+    if state_exists:
+        try:
+            state_mtime = datetime.fromtimestamp(
+                state_path.stat().st_mtime, tz=timezone.utc
+            ).isoformat()
+            with open(state_path) as _f:
+                _s = _json.load(_f)
+            tip_count = len(_s.get("locked_tips", []))
+        except Exception:
+            pass
+
+    return {
+        "trade_date": today.isoformat(),
+        "state_file_exists": state_exists,
+        "state_file_last_modified": state_mtime,
+        "tip_count_in_state": tip_count,
+        "scheduled_jobs": [
+            {"id": "morning_run", "time_ist": "08:10", "days": "Mon-Fri"},
+            {"id": "lock_levels", "time_ist": "09:10", "days": "Mon-Fri"},
+        ],
+        "pipeline_mock_mode": os.environ.get("PIPELINE_MOCK", "false"),
+        "note": "Set PIPELINE_MOCK=true to run pipeline with synthetic data (no live feeds needed)",
+    }
