@@ -421,25 +421,34 @@ def home_snapshot():
         data_status = "fresh"
         last_updated = _hybrid_snap.get("last_updated", last_updated)
 
-    # Hybrid live index prices override stale cache values
-    _h_nifty    = _hybrid_snap.get("nifty", {})
-    _h_bnifty   = _hybrid_snap.get("bank_nifty", {})
-    _h_vix      = _hybrid_snap.get("india_vix", {})
+    # Hybrid live index prices — normalise to {close, change_pct, source} format
+    def _norm_hybrid(h: dict) -> dict | None:
+        """Convert hybrid fetcher's {price, change_pct} to {close, change_pct, source}."""
+        if not h or not h.get("price"):
+            return None
+        return {"close": h["price"], "change_pct": h.get("change_pct", 0.0),
+                "source": h.get("source", "yfinance_live")}
+
+    _h_nifty  = _norm_hybrid(_hybrid_snap.get("nifty", {}))   if _hybrid_live else None
+    _h_bnifty = _norm_hybrid(_hybrid_snap.get("bank_nifty", {})) if _hybrid_live else None
+    _h_vix    = _norm_hybrid(_hybrid_snap.get("india_vix", {}))  if _hybrid_live else None
 
     # ── market indices ───────────────────────────────────────────────────────
     # Try live feed cache first, then fall back to state file
     nifty_data = (
-        (_h_nifty if _hybrid_live and _h_nifty.get("price") else None) or
+        _h_nifty or
         asia_cache.get("NIFTY") or
         state.get("nifty") or
         {"close": 0.0, "change_pct": 0.0}
     )
     bnifty_data = (
+        _h_bnifty or
         asia_cache.get("BANK_NIFTY") or
         state.get("bank_nifty") or
         {"close": 0.0, "change_pct": 0.0}
     )
     vix_data = (
+        _h_vix or
         us_cache.get("VIX") or
         asia_cache.get("INDIA_VIX") or
         state.get("india_vix") or
