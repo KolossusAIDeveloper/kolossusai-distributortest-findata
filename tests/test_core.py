@@ -12,6 +12,10 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+# Skip all Parquet-dependent tests when pyarrow is not installed (sandbox env).
+# These tests pass in Docker where requirements.txt is fully installed.
+pyarrow = pytest.importorskip("pyarrow", reason="pyarrow not installed — skipping Parquet tests")
+
 from findata.storage.file_store import FileStore
 from findata.adapters.mock_adapter import MockAdapter
 from findata.ingest.nse_eod import NSEEODIngestor

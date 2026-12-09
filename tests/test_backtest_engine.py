@@ -11,6 +11,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+pytest.importorskip("pyarrow", reason="pyarrow not installed — skipping Parquet backtest tests")
+
 from findata.data.candle_loader import MockCandleAdapter, CandleLoader
 from findata.backtest.costs import CostConfig, compute_trade_cost
 from findata.backtest.engine import BacktestEngine, TipLevels, TradeResult

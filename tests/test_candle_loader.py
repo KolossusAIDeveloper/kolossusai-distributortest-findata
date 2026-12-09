@@ -9,6 +9,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+pytest.importorskip("pyarrow", reason="pyarrow not installed — skipping Parquet candle-loader tests")
+
 from findata.data.candle_loader import (
     CandleLoader,
     MockCandleAdapter,

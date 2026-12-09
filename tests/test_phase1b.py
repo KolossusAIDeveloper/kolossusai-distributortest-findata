@@ -16,6 +16,13 @@ import tempfile
 
 import pytest
 
+# Mark tests that write Parquet (need pyarrow) so they skip gracefully in envs
+# where pyarrow is not installed (e.g. the sandbox). They pass in Docker.
+_needs_parquet = pytest.mark.skipif(
+    not __import__("importlib").util.find_spec("pyarrow"),
+    reason="pyarrow not installed — skipping Parquet-dependent circuit-breaker tests",
+)
+
 # ── FeedResult ───────────────────────────────────────────────────────────────
 
 def test_feed_result_to_dict():
@@ -199,6 +206,7 @@ def test_us_holiday_does_not_halt_india():
 
 # ── Circuit Breaker (full Phase 1B) ─────────────────────────────────────────
 
+@_needs_parquet
 def test_circuit_breaker_pass_on_trading_day():
     """CB should PASS on a normal trading day with mock data populated."""
     import tempfile
@@ -242,6 +250,7 @@ def test_circuit_breaker_halt_on_holiday():
     assert result.decision == "HALT"
 
 
+@_needs_parquet
 def test_circuit_breaker_state_written():
     """CB result should be written to daily state file."""
     import tempfile
