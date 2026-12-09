@@ -23,7 +23,7 @@ class FeedManager:
     Set use_mock=True for offline / testing. Live mode requires yfinance.
     """
 
-    def __init__(self, cache_dir: Path, use_mock: bool = True):
+    def __init__(self, cache_dir: Path, use_mock: bool = False):
         self.cache_dir = Path(cache_dir)
         self.use_mock = use_mock
 

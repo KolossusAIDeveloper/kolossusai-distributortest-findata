@@ -45,12 +45,19 @@ from contextlib import asynccontextmanager
 
 @asynccontextmanager
 async def _lifespan(application: FastAPI):
-    """Start the in-process pipeline scheduler on FastAPI startup."""
+    """Start the in-process pipeline scheduler and refresh live feeds on startup."""
     try:
         from findata.scheduler import start_scheduler
-        start_scheduler()
+        start_scheduler()  # also calls _refresh_live_feeds() internally
     except Exception as exc:
         logger.warning("Pipeline scheduler failed to start: %s", exc)
+        # Even if scheduler fails, still try a one-off live feed refresh
+        if _LIVE_MODE:
+            try:
+                from findata.scheduler import _refresh_live_feeds
+                _refresh_live_feeds()
+            except Exception as exc2:
+                logger.warning("Fallback live feed refresh failed: %s", exc2)
     yield
 
 
@@ -128,20 +135,41 @@ def _load_state(trade_date: date) -> Dict[str, Any]:
         return {}
 
 
+_LIVE_MODE = os.environ.get("PIPELINE_MOCK", "false").lower() != "true"
+
+
 def _load_feed_cache(feed_name: str) -> Optional[Dict[str, Any]]:
-    """Load the most recent cached JSON file for a feed."""
+    """Load the most recent cached JSON file for a feed.
+
+    In live mode (PIPELINE_MOCK != true) skips files whose source field is
+    'mock' so synthetic prices are never served to real users.
+    """
     feed_dir = FEEDS_CACHE / feed_name
     if not feed_dir.exists():
         return None
     files = sorted(feed_dir.glob("*.json"), reverse=True)
-    if not files:
-        return None
-    try:
-        with open(files[0]) as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
-        logger.warning("Failed to read feed cache %s: %s", files[0], e)
-        return None
+    for cache_file in files:
+        try:
+            with open(cache_file) as f:
+                data = json.load(f)
+            # Skip mock-sourced cache when running in live mode
+            if _LIVE_MODE and data.get("source") == "mock":
+                logger.debug("Skipping mock cache %s in live mode", cache_file)
+                continue
+            # Also skip files flagged as mock inside the data quotes
+            if _LIVE_MODE:
+                quotes = data.get("data", {})
+                if isinstance(quotes, dict):
+                    inner = quotes.get("quotes", quotes)
+                    if isinstance(inner, dict) and inner:
+                        sample = next(iter(inner.values()), {})
+                        if isinstance(sample, dict) and sample.get("source") == "mock":
+                            logger.debug("Skipping mock-quoted cache %s in live mode", cache_file)
+                            continue
+            return data
+        except (json.JSONDecodeError, OSError) as e:
+            logger.warning("Failed to read feed cache %s: %s", cache_file, e)
+    return None
 
 
 def _load_fii_dii(trade_date: date) -> Optional[Dict[str, Any]]:
@@ -293,7 +321,65 @@ class MarketSnapshot(BaseModel):
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "time": _utcnow().isoformat()}
+    return {"status": "ok", "time": _utcnow().isoformat(), "live_mode": _LIVE_MODE}
+
+
+@app.post("/api/feeds/refresh")
+def refresh_feeds():
+    """Force a live re-fetch of US and Asia market feeds, bypassing cache.
+    Deletes any stale/mock cache files for today before fetching.
+    """
+    from pathlib import Path as _Path
+    import shutil
+
+    today = date.today()
+    refreshed = []
+    errors = []
+
+    try:
+        from findata.feeds.feed_manager import FeedManager
+        # Always use live mode for refresh
+        mgr = FeedManager(cache_dir=DATA_DIR / "feeds", use_mock=False)
+
+        # Delete today's cache files so BaseFeed._load_cache misses and re-fetches
+        for feed_name in ("us_markets", "asia_markets"):
+            cache_file = DATA_DIR / "feeds" / feed_name / f"{today.isoformat()}.json"
+            if cache_file.exists():
+                cache_file.unlink(missing_ok=True)
+            # Also clear any mock-sourced cache files for other dates
+            feed_dir = DATA_DIR / "feeds" / feed_name
+            if feed_dir.exists():
+                for f in feed_dir.glob("*.json"):
+                    try:
+                        import json as _j
+                        raw = _j.loads(f.read_text())
+                        src = raw.get("source", "")
+                        inner = raw.get("data", {})
+                        if isinstance(inner, dict):
+                            q = inner.get("quotes", inner)
+                            if isinstance(q, dict) and q:
+                                src = next(iter(q.values()), {}).get("source", src)
+                        if src == "mock":
+                            f.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
+        result = mgr.fetch_all(as_of=today)
+        for feed_name, feed_result in result.items():
+            if feed_result.success:
+                refreshed.append(feed_name)
+            else:
+                errors.append(f"{feed_name}: {feed_result.error}")
+    except Exception as exc:
+        errors.append(str(exc))
+
+    return {
+        "refreshed": refreshed,
+        "errors": errors,
+        "trade_date": today.isoformat(),
+        "last_updated": _utcnow().isoformat(),
+        "live_mode": _LIVE_MODE,
+    }
 
 
 # ---------------------------------------------------------------------------

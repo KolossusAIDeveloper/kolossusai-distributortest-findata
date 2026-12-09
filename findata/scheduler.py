@@ -110,11 +110,67 @@ def start_scheduler() -> None:
         "[scheduler] APScheduler started — morning_run@08:10 IST, lock_levels@09:10 IST (weekdays)"
     )
 
-    # Seed today's state file on server startup if it doesn't exist yet
-    # This ensures the API returns something on first boot even before 8:10 AM
+    # Always refresh live feeds on startup (clears stale/mock cache)
+    # then seed today's state file if it doesn't exist
+    _refresh_live_feeds()
     _seed_today_if_missing()
 
     return scheduler
+
+
+def _refresh_live_feeds() -> None:
+    """
+    On server startup, purge any mock-sourced feed cache files and fetch
+    live data via yfinance so the API immediately returns real prices.
+    Skipped when PIPELINE_MOCK=true (test/offline mode).
+    """
+    use_mock = os.environ.get("PIPELINE_MOCK", "false").lower() == "true"
+    if use_mock:
+        logger.info("[scheduler] PIPELINE_MOCK=true — skipping live feed refresh at startup")
+        return
+
+    try:
+        import json as _j
+        from pathlib import Path as _Path
+        from datetime import date as _date
+
+        feeds_dir = _Path("data/feeds")
+        today = _date.today()
+
+        # Purge mock-sourced cache files so BaseFeed re-fetches live
+        purged = 0
+        for feed_name in ("us_markets", "asia_markets"):
+            feed_dir = feeds_dir / feed_name
+            if not feed_dir.exists():
+                continue
+            for f in list(feed_dir.glob("*.json")):
+                try:
+                    raw = _j.loads(f.read_text())
+                    src = raw.get("source", "")
+                    inner = raw.get("data", {})
+                    if isinstance(inner, dict):
+                        q = inner.get("quotes", inner)
+                        if isinstance(q, dict) and q:
+                            src = next(iter(q.values()), {}).get("source", src)
+                    if src == "mock":
+                        f.unlink(missing_ok=True)
+                        purged += 1
+                except Exception:
+                    pass
+
+        if purged:
+            logger.info("[scheduler] Purged %d mock cache file(s) before live fetch", purged)
+
+        from findata.feeds.feed_manager import FeedManager
+        mgr = FeedManager(cache_dir=feeds_dir, use_mock=False)
+        result = mgr.fetch_all(as_of=today)
+        for name, r in result.items():
+            if r.success:
+                logger.info("[scheduler] Live feed refreshed: %s source=%s", name, r.source)
+            else:
+                logger.warning("[scheduler] Live feed %s failed: %s", name, r.error)
+    except Exception as exc:
+        logger.warning("[scheduler] Live feed refresh failed: %s", exc)
 
 
 def _seed_today_if_missing() -> None:

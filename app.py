@@ -756,7 +756,10 @@ If any CRITICAL check fails: **pipeline halts, nothing is published, analyst is 
 # ══════════════════════════════════════════════════════════════════════════════
 st.markdown("---")
 st.markdown("## Phase 1B — External Feeds, Broker Adapter, Schedules")
-st.markdown('<div class="banner">⚡ Paper / Internal mode — Phase 1B data feeds are mock (offline). Live feeds require yfinance install.</div>', unsafe_allow_html=True)
+import os as _os
+_pipeline_mock = _os.environ.get("PIPELINE_MOCK", "false").lower() == "true"
+_live_badge = "🟡 Mock mode (PIPELINE_MOCK=true)" if _pipeline_mock else "🟢 Live mode — yfinance + Alpha Vantage"
+st.markdown(f'<div class="banner">⚡ Paper / Internal mode — Feeds: {_live_badge}</div>', unsafe_allow_html=True)
 
 from findata.feeds.feed_manager import FeedManager
 from findata.broker.mock_broker import MockBrokerAdapter
@@ -771,10 +774,13 @@ p1b_tab1, p1b_tab2, p1b_tab3, p1b_tab4, p1b_tab5 = st.tabs([
 # ── Phase 1B Tab 1: US & Asia Feeds ─────────────────────────────────────────
 with p1b_tab1:
     st.markdown("#### Market Data Feeds")
-    st.info("All data shown is **mock/synthetic** (deterministic, seeded by date). Wire in `use_mock=False` with yfinance for live data.")
+    if _pipeline_mock:
+        st.info("Mock mode (PIPELINE_MOCK=true) — data is synthetic. Set PIPELINE_MOCK=false for live yfinance data.")
+    else:
+        st.success("Live mode — fetching real data from yfinance + Alpha Vantage.")
 
     feed_date = st.date_input("Feed date", value=date.today(), key="feed_date_1b")
-    feed_mgr = FeedManager(cache_dir=DATA_DIR / "feeds", use_mock=True)
+    feed_mgr = FeedManager(cache_dir=DATA_DIR / "feeds", use_mock=_pipeline_mock)
 
     col_us, col_asia = st.columns(2)
 
@@ -964,7 +970,7 @@ with p1b_tab4:
             ingestor = NSEEODIngestor(adapter, store)
             ingestor.ingest_date(cb_date, force=False)
 
-        feed_mgr_cb = FeedManager(cache_dir=DATA_DIR / "feeds", use_mock=True)
+        feed_mgr_cb = FeedManager(cache_dir=DATA_DIR / "feeds", use_mock=_pipeline_mock)
         cb_runner = CircuitBreaker(store=store, feed_manager=feed_mgr_cb)
         cb_result = cb_runner.run(cb_date)
 
