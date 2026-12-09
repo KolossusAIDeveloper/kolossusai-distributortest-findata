@@ -39,9 +39,16 @@ tab_us, tab_forex, tab_single, tab_info = st.tabs(
 cache_dir = Path("data/cache")
 cache_dir.mkdir(parents=True, exist_ok=True)
 
-from findata.feeds.alpha_vantage import AlphaVantageAdapter, AV_US_SYMBOLS, AV_FOREX_SYMBOLS, AV_LIMITATIONS
-
-av = AlphaVantageAdapter(cache_dir=cache_dir)
+try:
+    from findata.feeds.alpha_vantage import AlphaVantageAdapter, AV_US_SYMBOLS, AV_FOREX_SYMBOLS, AV_LIMITATIONS
+    av = AlphaVantageAdapter(cache_dir=cache_dir)
+    # Inject the key explicitly so the adapter is always enabled
+    av.api_key = api_key
+    ADAPTER_OK = True
+except Exception as _av_err:
+    ADAPTER_OK = False
+    st.error(f"⚠️ AlphaVantage adapter failed to load: {_av_err}")
+    st.stop()
 
 # ── US Quotes tab ─────────────────────────────────────────────────────────────
 with tab_us:
