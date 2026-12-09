@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, timedelta
+from pathlib import Path
 
 import streamlit as st
 
@@ -48,8 +49,9 @@ with st.sidebar:
 # ---------------------------------------------------------------------------
 # Run pipeline or load cache
 # ---------------------------------------------------------------------------
-result = None
-error_msg = None
+result: dict | None = None
+tagged_records: list[dict] = []
+error_msg: str | None = None
 
 if run_pipeline:
     with st.spinner("Fetching announcements from NSE/BSE and tagging…"):
@@ -59,6 +61,9 @@ if run_pipeline:
                 for_date=for_date,
                 force_refetch=force_refetch,
             )
+            tagged_records = result.get("tagged", [])
+            st.session_state["ann_result"] = result
+            st.session_state["ann_tagged"] = tagged_records
             st.success(
                 f"Done — {result['total_fetched']} fetched, "
                 f"{result['total_tagged']} tagged, "
@@ -68,137 +73,135 @@ if run_pipeline:
             error_msg = str(exc)
             st.error(f"Pipeline error: {exc}")
 else:
-    # Load from cache (no network call)
-    try:
-        from findata.feeds.announcements_pipeline import load_tagged
-        tagged = load_tagged(for_date)
-        if tagged:
-            result = {
-                "date": for_date.isoformat(),
-                "total_fetched": len(tagged),
-                "total_tagged": len(tagged),
-                "vetoed_symbols": sorted({r["symbol"] for r in tagged if r.get("is_vetoed")}),
-                "stale_data": any(r.get("stale_data") for r in tagged),
-                "tagged": tagged,
-            }
-        else:
-            st.info(
-                f"No cached announcements for {for_date}. "
-                "Click **▶ Fetch & Tag Now** to fetch from NSE/BSE."
-            )
-    except Exception as exc:
-        error_msg = str(exc)
-        st.warning(f"Could not load cache: {exc}")
-
-if error_msg or result is None:
-    st.stop()
+    # Load from session state or cache (no network call)
+    if "ann_result" in st.session_state:
+        result = st.session_state["ann_result"]
+        tagged_records = st.session_state.get("ann_tagged", [])
+    else:
+        try:
+            from findata.feeds.announcements_pipeline import load_tagged
+            cached = load_tagged(for_date)
+            if cached:
+                tagged_records = cached
+                result = {
+                    "date": for_date.isoformat(),
+                    "total_fetched": len(cached),
+                    "total_tagged": len(cached),
+                    "vetoed_symbols": sorted({r["symbol"] for r in cached if r.get("is_vetoed")}),
+                    "stale_data": any(r.get("stale_data") for r in cached),
+                    "tagged": cached,
+                }
+        except Exception as exc:
+            error_msg = str(exc)
+            st.warning(f"Could not load cache: {exc}")
 
 # ---------------------------------------------------------------------------
-# Summary row  (result is guaranteed non-None past this point)
+# Summary row
 # ---------------------------------------------------------------------------
-result = result or {}
-stale_badge = " ⚠️ STALE DATA" if result.get("stale_data") else ""
-st.markdown(f"### Results for {result.get('date', 'today')}{stale_badge}")
+if result:
+    stale_badge = " ⚠️ STALE DATA" if result.get("stale_data") else ""
+    st.markdown(f"### Results for {result.get('date', 'today')}{stale_badge}")
 
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("Fetched", result.get("total_fetched", 0))
-col2.metric("Tagged", result.get("total_tagged", 0))
-col3.metric("Vetoed symbols", len(result.get("vetoed_symbols", [])))
-col4.metric(
-    "Data status",
-    "⚠️ Stale" if result.get("stale_data") else "✅ Fresh",
-)
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Fetched", result.get("total_fetched", 0))
+    col2.metric("Tagged", result.get("total_tagged", 0))
+    col3.metric("Vetoed symbols", len(result.get("vetoed_symbols", [])))
+    col4.metric(
+        "Data status",
+        "⚠️ Stale" if result.get("stale_data") else "✅ Fresh",
+    )
 
-if result.get("vetoed_symbols"):
-    st.error(
-        f"**Vetoed — BLOCKED from watchlist:** {', '.join(result.get('vetoed_symbols', []))}  \n"
-        "These symbols have hard-veto flags (SEBI action, fraud, auditor exit, default, etc.) "
-        "and are automatically excluded from today's tip candidates."
+    if result.get("vetoed_symbols"):
+        st.error(
+            f"**Vetoed — BLOCKED from watchlist:** {', '.join(result.get('vetoed_symbols', []))}  \n"
+            "These symbols have hard-veto flags (SEBI action, fraud, auditor exit, default, etc.) "
+            "and are automatically excluded from today's tip candidates."
+        )
+elif error_msg:
+    st.warning(f"Could not load announcements: {error_msg}")
+else:
+    st.info(
+        f"No cached announcements for {for_date}. "
+        "Click **▶ Fetch & Tag Now** to fetch from NSE/BSE."
     )
 
 # ---------------------------------------------------------------------------
 # Tagged announcements table
 # ---------------------------------------------------------------------------
-tagged_records: list[dict] = result.get("tagged", [])
+st.subheader(f"Tagged Announcements — {for_date}")
 
-if not tagged_records:
-    st.info("No tagged announcements to display.")
-    st.stop()
+if tagged_records:
+    # Filters
+    st.markdown("#### Filter")
+    fcol1, fcol2 = st.columns(2)
+    with fcol1:
+        show_vetoed_only = st.checkbox("Show vetoed only", value=False)
+    with fcol2:
+        all_tags = sorted({tag for r in tagged_records for tag in r.get("tags", [])})
+        tag_filter = st.multiselect("Filter by tag", all_tags, default=[])
 
-# Filters
-st.markdown("#### Filter")
-fcol1, fcol2 = st.columns(2)
-with fcol1:
-    show_vetoed_only = st.checkbox("Show vetoed only", value=False)
-with fcol2:
-    all_tags = sorted({tag for r in tagged_records for tag in r.get("tags", [])})
-    tag_filter = st.multiselect("Filter by tag", all_tags, default=[])
+    filtered = tagged_records
+    if show_vetoed_only:
+        filtered = [r for r in filtered if r.get("is_vetoed")]
+    if tag_filter:
+        filtered = [r for r in filtered if any(t in r.get("tags", []) for t in tag_filter)]
 
-filtered = tagged_records
-if show_vetoed_only:
-    filtered = [r for r in filtered if r.get("is_vetoed")]
-if tag_filter:
-    filtered = [r for r in filtered if any(t in r.get("tags", []) for t in tag_filter)]
+    st.caption(f"Showing {len(filtered)} of {len(tagged_records)} announcements")
 
-st.caption(f"Showing {len(filtered)} of {len(tagged_records)} announcements")
+    # Render cards
+    for rec in filtered:
+        symbol = rec.get("symbol") or "—"
+        title = rec.get("title") or "—"
+        tags = rec.get("tags") or []
+        vetoes = rec.get("vetoes") or []
+        score = rec.get("score_signal", 0.0)
+        is_vetoed = rec.get("is_vetoed", False)
+        summary = rec.get("summary") or ""
+        source = rec.get("source") or "?"
+        stale = rec.get("stale_data", False)
 
-# Render cards
-for rec in filtered:
-    symbol = rec.get("symbol") or "—"
-    title = rec.get("title") or "—"
-    tags = rec.get("tags") or []
-    vetoes = rec.get("vetoes") or []
-    score = rec.get("score_signal", 0.0)
-    is_vetoed = rec.get("is_vetoed", False)
-    summary = rec.get("summary") or ""
-    source = rec.get("source") or "?"
-    stale = rec.get("stale_data", False)
+        if is_vetoed:
+            badge = "🚫 VETOED"
+        elif score >= 0.1:
+            badge = "🟢 Bullish signal"
+        elif score <= -0.1:
+            badge = "🔴 Bearish signal"
+        else:
+            badge = "⚪ Neutral"
 
-    # Card header colour
-    if is_vetoed:
-        header_color = "#7f1d1d"
-        badge = "🚫 VETOED"
-    elif score >= 0.1:
-        header_color = "#14532d"
-        badge = "🟢 Bullish signal"
-    elif score <= -0.1:
-        header_color = "#7f1d1d"
-        badge = "🔴 Bearish signal"
-    else:
-        header_color = "#1e3a5f"
-        badge = "⚪ Neutral"
+        with st.expander(
+            f"**{symbol}** [{source}] — {title[:80]}{'…' if len(title) > 80 else ''}  |  {badge}",
+            expanded=is_vetoed,
+        ):
+            c1, c2, c3 = st.columns([1, 1, 1])
+            c1.markdown(f"**Symbol:** `{symbol}`")
+            c2.markdown(f"**Source:** {source}")
+            c3.markdown(f"**Score signal:** `{score:+.3f}`")
 
-    with st.expander(
-        f"**{symbol}** [{source}] — {title[:80]}{'…' if len(title) > 80 else ''}  |  {badge}",
-        expanded=is_vetoed,
-    ):
-        c1, c2, c3 = st.columns([1, 1, 1])
-        c1.markdown(f"**Symbol:** `{symbol}`")
-        c2.markdown(f"**Source:** {source}")
-        c3.markdown(f"**Score signal:** `{score:+.3f}`")
+            if tags:
+                st.markdown("**Tags:** " + "  ".join(f"`{t}`" for t in tags))
+            if vetoes:
+                st.error("**Veto flags:** " + "  ".join(f"`{v}`" for v in vetoes))
+            if stale:
+                st.warning("⚠️ This record was served from stale cache (feed unavailable at fetch time).")
 
-        if tags:
-            st.markdown("**Tags:** " + "  ".join(f"`{t}`" for t in tags))
-        if vetoes:
-            st.error("**Veto flags:** " + "  ".join(f"`{v}`" for v in vetoes))
-        if stale:
-            st.warning("⚠️ This record was served from stale cache (feed unavailable at fetch time).")
+            st.markdown(f"**Summary:**  \n{summary}")
 
-        st.markdown(f"**Summary:**  \n{summary}")
-
-        with st.expander("Raw announcement text"):
-            st.text(title + "\n\n" + (rec.get("body") or ""))
+            with st.expander("Raw announcement text"):
+                st.text(title + "\n\n" + (rec.get("body") or ""))
+else:
+    if result and result.get("total_tagged", 0) == 0:
+        st.info("No announcements to display for this date.")
 
 # ---------------------------------------------------------------------------
 # State file viewer
 # ---------------------------------------------------------------------------
+st.divider()
 with st.expander("🗂️ Daily state file (announcements section)", expanded=False):
-    import json as _json
-    from pathlib import Path
     state_path = Path("state") / f"{for_date.isoformat()}.json"
     if state_path.exists():
         try:
-            state = _json.loads(state_path.read_text())
+            state = json.loads(state_path.read_text())
             ann_state = state.get("announcements", {})
             st.json({
                 "total_tagged": ann_state.get("total_tagged"),
