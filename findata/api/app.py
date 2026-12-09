@@ -326,44 +326,39 @@ def health():
 
 @app.post("/api/feeds/refresh")
 def refresh_feeds():
-    """Force a live re-fetch of US and Asia market feeds, bypassing cache.
-    Deletes any stale/mock cache files for today before fetching.
-    """
-    from pathlib import Path as _Path
-    import shutil
-
+    """Force a live re-fetch of all market feeds from Yahoo Finance, bypassing cache."""
     today = date.today()
     refreshed = []
     errors = []
 
+    # 1. Clear Yahoo Finance in-memory + disk cache (primary source)
+    try:
+        from findata.feeds.yahoo_finance import clear_cache as _yf_clear_cache, get_market_snapshot as _yf_snap
+        _yf_clear_cache()
+        snap = _yf_snap(force_refresh=True)
+        if snap.get("data_status") in ("fresh", "delayed"):
+            refreshed.append("yahoo_finance")
+        else:
+            errors.append("yahoo_finance: snapshot returned unavailable status")
+    except Exception as exc:
+        errors.append(f"yahoo_finance: {exc}")
+
+    # 2. Clear hybrid fetcher live cache
+    try:
+        from findata.data.hybrid_fetcher import clear_live_cache
+        clear_live_cache()
+        refreshed.append("hybrid_live_cache")
+    except Exception as exc:
+        errors.append(f"hybrid_cache: {exc}")
+
+    # 3. Also refresh legacy feed manager cache files (us_markets, asia_markets)
     try:
         from findata.feeds.feed_manager import FeedManager
-        # Always use live mode for refresh
         mgr = FeedManager(cache_dir=DATA_DIR / "feeds", use_mock=False)
-
-        # Delete today's cache files so BaseFeed._load_cache misses and re-fetches
         for feed_name in ("us_markets", "asia_markets"):
             cache_file = DATA_DIR / "feeds" / feed_name / f"{today.isoformat()}.json"
             if cache_file.exists():
                 cache_file.unlink(missing_ok=True)
-            # Also clear any mock-sourced cache files for other dates
-            feed_dir = DATA_DIR / "feeds" / feed_name
-            if feed_dir.exists():
-                for f in feed_dir.glob("*.json"):
-                    try:
-                        import json as _j
-                        raw = _j.loads(f.read_text())
-                        src = raw.get("source", "")
-                        inner = raw.get("data", {})
-                        if isinstance(inner, dict):
-                            q = inner.get("quotes", inner)
-                            if isinstance(q, dict) and q:
-                                src = next(iter(q.values()), {}).get("source", src)
-                        if src == "mock":
-                            f.unlink(missing_ok=True)
-                    except Exception:
-                        pass
-
         result = mgr.fetch_all(as_of=today)
         for feed_name, feed_result in result.items():
             if feed_result.success:
@@ -371,14 +366,15 @@ def refresh_feeds():
             else:
                 errors.append(f"{feed_name}: {feed_result.error}")
     except Exception as exc:
-        errors.append(str(exc))
+        errors.append(f"feed_manager: {exc}")
 
     return {
         "refreshed": refreshed,
         "errors": errors,
         "trade_date": today.isoformat(),
         "last_updated": _utcnow().isoformat(),
-        "live_mode": _LIVE_MODE,
+        "primary_source": "yahoo_finance",
+        "dhan_status": "disabled_pending_credentials",
     }
 
 

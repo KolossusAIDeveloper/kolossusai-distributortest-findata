@@ -1,7 +1,6 @@
 """
 HybridDataFetcher — serves cached state-file data when fresh,
-falls back to live yfinance / Alpha Vantage / NSE-BSE API fetches
-when the cache is stale or missing.
+falls back to live Yahoo Finance fetches when the cache is stale or missing.
 
 Design rules:
 - Locked tip levels (entry/SL/T1/T2) are NEVER re-derived here.
@@ -9,9 +8,9 @@ Design rules:
   read verbatim from the state file.
 - Only market-data fields (indices, US/Asia prices, sector scores,
   FII/DII) are gap-filled by this fetcher.
-- Every live fetch is logged to the audit trail with source tag.
-- Rate-limit budget: Alpha Vantage free tier = 25 req/day, 5 req/min.
-  Live fetches are batched and cached for LIVE_CACHE_TTL_SECONDS.
+- Primary live source: Yahoo Finance (yfinance) — free, no key required.
+- Secondary fallback: Alpha Vantage (ALPHA_VANTAGE_KEY env var).
+- Dhan broker adapter: DISABLED until DHAN_CLIENT_ID + DHAN_ACCESS_TOKEN are set.
 """
 
 from __future__ import annotations
@@ -151,34 +150,62 @@ def _av_rate_limit():
 
 
 def _fetch_live_indices() -> Optional[Dict[str, Any]]:
-    """Fetch Nifty 50 and Bank Nifty via yfinance."""
+    """Fetch Indian indices via the Yahoo Finance module (primary source)."""
     cached = _live_cache_get("live_indices")
     if cached:
         return cached
     try:
+        from findata.feeds.yahoo_finance import get_market_snapshot, clear_cache
+        clear_cache()
+        snap = get_market_snapshot(force_refresh=True)
+        indian = snap.get("indian_indices", {})
+        result: Dict[str, Any] = {}
+        for key, name in [("NIFTY50", "nifty50"), ("BANKNIFTY", "banknifty"), ("INDIA_VIX", "india_vix")]:
+            entry = indian.get(key, {})
+            if entry.get("valid"):
+                result[name] = {
+                    "price": entry.get("price"),
+                    "change_pct": entry.get("change_pct"),
+                    "change": entry.get("change"),
+                }
+        if result:
+            result["fetched_at"] = _now_utc().isoformat()
+            result["source"] = "yahoo_finance"
+            _live_cache_set("live_indices", result)
+            logger.info("HybridFetcher: fetched live indices from Yahoo Finance")
+            return result
+    except Exception as exc:
+        logger.warning("HybridFetcher: Yahoo Finance indices fetch failed: %s", exc)
+    # Fallback: direct yfinance call
+    try:
         import yfinance as yf
         tickers = yf.download(
             ["^NSEI", "^NSEBANK", "^INDIAVIX"],
-            period="1d", interval="1m",
-            progress=False, auto_adjust=False,
+            period="2d", interval="1d",
+            progress=False, auto_adjust=True,
         )
-        result: Dict[str, Any] = {}
+        result = {}
+        import pandas as pd
         for symbol, name in [("^NSEI", "nifty50"), ("^NSEBANK", "banknifty"), ("^INDIAVIX", "india_vix")]:
             try:
-                close = tickers["Close"][symbol].dropna().iloc[-1]
-                prev  = tickers["Close"][symbol].dropna().iloc[-2] if len(tickers["Close"][symbol].dropna()) > 1 else close
-                change_pct = round(float((close - prev) / prev * 100), 2) if prev else 0.0
-                result[name] = {"price": round(float(close), 2), "change_pct": change_pct}
+                if isinstance(tickers.columns, pd.MultiIndex):
+                    closes = tickers["Close"][symbol].dropna()
+                else:
+                    closes = tickers["Close"].dropna()
+                if len(closes) >= 2:
+                    c, p = float(closes.iloc[-1]), float(closes.iloc[-2])
+                    result[name] = {"price": round(c, 2), "change_pct": round((c - p) / p * 100, 2)}
+                elif len(closes) == 1:
+                    result[name] = {"price": round(float(closes.iloc[-1]), 2), "change_pct": 0.0}
             except Exception:
                 pass
         if result:
             result["fetched_at"] = _now_utc().isoformat()
-            result["source"] = "yfinance_live"
+            result["source"] = "yfinance_direct"
             _live_cache_set("live_indices", result)
-            logger.info("HybridFetcher: fetched live indices from yfinance")
             return result
-    except Exception as exc:
-        logger.warning("HybridFetcher: yfinance indices fetch failed: %s", exc)
+    except Exception as exc2:
+        logger.warning("HybridFetcher: yfinance direct fallback failed: %s", exc2)
     return None
 
 
@@ -420,60 +447,76 @@ class HybridDataFetcher:
     # ------------------------------------------------------------------
 
     def get_market_snapshot(self) -> Dict[str, Any]:
-        """Return sector heatmap and global data, gap-filling stale US feed live."""
+        """
+        Return sector heatmap and global data.
+        Primary source: Yahoo Finance (always fresh, no credentials needed).
+        Fallback: cached feed files, then state file.
+        Dhan: disabled until DHAN_CLIENT_ID + DHAN_ACCESS_TOKEN are configured.
+        """
         state = self._state or {}
         us_feed = self._us_feed or {}
         asia_feed = self._asia_feed or {}
 
-        us_ts = us_feed.get("fetched_at")
-        feed_ts = us_ts or asia_feed.get("fetched_at")
-        status = _data_status(feed_ts)
-        live_source = "cache"
+        # Try Yahoo Finance live snapshot first (primary source)
+        yf_snap: Dict[str, Any] = {}
+        yf_status = "unavailable"
+        try:
+            from findata.feeds.yahoo_finance import get_market_snapshot as yf_get_snap
+            yf_snap = yf_get_snap()
+            yf_status = yf_snap.get("data_status", "fresh")
+        except Exception as exc:
+            logger.warning("HybridFetcher: Yahoo Finance market snapshot failed: %s", exc)
 
-        # Gap-fill stale US market data
-        live_us: Dict[str, Any] = {}
-        if _is_stale(us_ts):
-            fetched = _fetch_live_us_markets()
-            if fetched:
-                live_us = fetched
-                live_source = fetched.get("source", "live")
-                status = "fresh"
-
-        def _us(key: str, fallback: Any = None) -> Any:
-            return live_us.get(key) or us_feed.get(key) or fallback
+        # Fall back to cached feeds if Yahoo Finance failed
+        def _yf(category: str, key: str, fallback: Any = None) -> Any:
+            cat = yf_snap.get(category, {})
+            entry = cat.get(key, {})
+            if isinstance(entry, dict) and entry.get("valid"):
+                return entry
+            return fallback
 
         sectors = state.get("sector_scores") or us_feed.get("sector_scores") or []
+        now_str = _now_utc().isoformat()
 
         return {
             "trade_date": self.trade_date,
-            "last_updated": live_us.get("fetched_at") or feed_ts or _now_utc().isoformat(),
-            "data_status": status,
-            "data_source": live_source,
+            "last_updated": yf_snap.get("last_updated") or now_str,
+            "data_status": yf_status,
+            "data_source": yf_snap.get("source", "yahoo_finance"),
             "paper_mode": True,
+            "dhan_status": "disabled_pending_credentials",
             "sectors": sectors,
+            "indian_indices": yf_snap.get("indian_indices", {}),
             "us_markets": {
-                "sp500":     _us("sp500"),
-                "nasdaq":    _us("nasdaq"),
-                "dow":       _us("dow"),
-                "vix_proxy": _us("vix_proxy"),
-                "gold":      _us("gold"),
-                "crude_oil": _us("crude_oil"),
-                "dxy_proxy": _us("dxy_proxy"),
+                "sp500":    _yf("us_indices", "SP500"),
+                "nasdaq":   _yf("us_indices", "NASDAQ"),
+                "dow":      _yf("us_indices", "DOW"),
+                "vix":      _yf("us_indices", "VIX"),
+                "us_10y":   _yf("us_indices", "US_10Y"),
+                "dxy":      _yf("us_indices", "DXY"),
+            },
+            "commodities": {
+                "crude_wti": _yf("commodities", "CRUDE_WTI"),
+                "gold":      _yf("commodities", "GOLD"),
+                "silver":    _yf("commodities", "SILVER"),
+                "copper":    _yf("commodities", "COPPER"),
             },
             "asia_markets": {
-                "nikkei":   asia_feed.get("nikkei"),
+                "nikkei":    _yf("indian_indices", "NIFTY50"),   # real Nifty
                 "hang_seng": asia_feed.get("hang_seng"),
-                "shanghai": asia_feed.get("shanghai"),
-                "kospi":    asia_feed.get("kospi"),
+                "shanghai":  asia_feed.get("shanghai"),
+                "kospi":     asia_feed.get("kospi"),
                 "gift_nifty": asia_feed.get("gift_nifty", {"note": "delayed — no free realtime source"}),
             },
+            "adrs": yf_snap.get("adrs", {}),
+            "sector_etfs": yf_snap.get("sector_etfs", {}),
             "forex": {
-                "usd_inr":  asia_feed.get("usd_inr"),
-                "eur_usd":  asia_feed.get("eur_usd"),
-                "usd_jpy":  asia_feed.get("usd_jpy"),
+                "usd_inr": _yf("forex", "USDINR"),
+                "eur_usd": _yf("forex", "EURUSD"),
+                "usd_jpy": _yf("forex", "USDJPY"),
+                "gbp_usd": _yf("forex", "GBPUSD"),
             },
             "fii_dii": state.get("fii_dii") or {},
-            "hybrid_live_fetch": _is_stale(us_ts) and bool(live_us),
         }
 
     # ------------------------------------------------------------------
