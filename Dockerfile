@@ -34,6 +34,11 @@ RUN mkdir -p /usr/share/nginx/html && \
 HTML
 
 RUN cat > /etc/nginx/sites-available/default << 'NGINX'
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
 server {
     listen 80;
 
@@ -54,25 +59,34 @@ server {
         proxy_connect_timeout 10s;
     }
 
-    # Streamlit (WebSocket + HTTP)
-    location /_stcore/ {
-        proxy_pass http://127.0.0.1:8501/_stcore/;
+    # Streamlit WebSocket endpoint (component streaming)
+    location /_stcore/stream {
+        proxy_pass http://127.0.0.1:8501/_stcore/stream;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
+        proxy_set_header Connection $connection_upgrade;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
         proxy_connect_timeout 10s;
+        proxy_buffering off;
     }
 
+    # Streamlit static + all page routes (including /NseBseApi, /YahooFinance etc.)
     location / {
         proxy_pass http://127.0.0.1:8501/;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
+        proxy_set_header Connection $connection_upgrade;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
         proxy_connect_timeout 10s;
+        proxy_buffering off;
     }
 }
 NGINX
