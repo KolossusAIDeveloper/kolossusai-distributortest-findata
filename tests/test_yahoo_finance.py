@@ -1,36 +1,41 @@
 """
 Tests for the Yahoo Finance feed module.
-All tests run offline using mocked yfinance — no network calls.
+All tests run offline using mocked HTTP — no network calls.
 """
 import json
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 import pytest
-import pandas as pd
-import numpy as np
 
 
-def _make_mock_download(tickers, prices=None):
-    """Build a minimal yfinance.download() return value."""
-    if prices is None:
-        prices = {t: [100.0, 101.0] for t in tickers}
+def _make_chart_response(price: float, prev_close: float = None, change_pct: float = None):
+    """Build a minimal Yahoo Finance chart API response."""
+    if prev_close is None:
+        prev_close = price * 0.99
+    if change_pct is None:
+        change_pct = round((price - prev_close) / prev_close * 100, 2) if prev_close else 0.0
+    return {
+        "chart": {
+            "result": [{
+                "meta": {
+                    "regularMarketPrice": price,
+                    "chartPreviousClose": prev_close,
+                    "regularMarketChangePercent": change_pct,
+                    "regularMarketVolume": 1000000,
+                    "currency": "INR",
+                }
+            }],
+            "error": None,
+        }
+    }
 
-    dates = pd.date_range("2026-12-08", periods=2)
-    if len(tickers) == 1:
-        df = pd.DataFrame({"Close": prices[tickers[0]], "Volume": [1000000, 1200000]}, index=dates)
-    else:
-        close_data = {t: prices.get(t, [100.0, 101.0]) for t in tickers}
-        df = pd.DataFrame(
-            close_data,
-            index=dates,
-        )
-        df.columns = pd.MultiIndex.from_tuples([("Close", t) for t in tickers])
-        vol_data = {t: [1000000, 1200000] for t in tickers}
-        vol_df = pd.DataFrame(vol_data, index=dates)
-        vol_df.columns = pd.MultiIndex.from_tuples([("Volume", t) for t in tickers])
-        df = pd.concat([df, vol_df], axis=1)
-    return df
+
+def _make_mock_response(price, prev_close=None, status_code=200):
+    mock = MagicMock()
+    mock.status_code = status_code
+    mock.json.return_value = _make_chart_response(price, prev_close)
+    return mock
 
 
 class TestSymbolMaps:
@@ -68,68 +73,70 @@ class TestSymbolMaps:
         assert "HDB" in ADRS
 
 
-class TestFetchBatch:
-    """_fetch_yfinance_batch parses results correctly."""
+class TestFetchOne:
+    """_fetch_one parses chart API responses correctly."""
 
-    @patch("yfinance.download")
-    def test_valid_prices_returned(self, mock_dl):
-        from findata.feeds.yahoo_finance import _fetch_yfinance_batch
-        mock_dl.return_value = _make_mock_download(["^NSEI", "^NSEBANK"], {"^NSEI": [24000, 24100], "^NSEBANK": [51000, 51200]})
-        result = _fetch_yfinance_batch(["^NSEI", "^NSEBANK"])
-        assert "^NSEI" in result
-        assert result["^NSEI"]["price"] == pytest.approx(24100.0, abs=1)
-        assert result["^NSEI"]["valid"] is True
-        assert result["^NSEI"]["source"] == "yahoo_finance"
+    def test_valid_price_returned(self):
+        from findata.feeds.yahoo_finance import _fetch_one
+        with patch("findata.feeds.yahoo_finance._SESSION") as mock_sess:
+            mock_sess.get.return_value = _make_mock_response(24100.0, 24000.0)
+            result = _fetch_one("^NSEI")
+        assert result is not None
+        assert result["price"] == pytest.approx(24100.0, abs=1)
+        assert result["valid"] is True
+        assert result["source"] == "yahoo_finance_api"
 
-    @patch("yfinance.download")
-    def test_change_pct_computed(self, mock_dl):
-        from findata.feeds.yahoo_finance import _fetch_yfinance_batch
-        mock_dl.return_value = _make_mock_download(["^NSEI"], {"^NSEI": [24000, 24240]})
-        result = _fetch_yfinance_batch(["^NSEI"])
-        chg = result["^NSEI"]["change_pct"]
-        assert chg == pytest.approx(1.0, abs=0.05)
+    def test_change_pct_computed(self):
+        from findata.feeds.yahoo_finance import _fetch_one
+        with patch("findata.feeds.yahoo_finance._SESSION") as mock_sess:
+            mock_resp = MagicMock()
+            mock_resp.status_code = 200
+            mock_resp.json.return_value = _make_chart_response(24240.0, 24000.0, 1.0)
+            mock_sess.get.return_value = mock_resp
+            result = _fetch_one("^NSEI")
+        assert result is not None
+        assert result["change_pct"] == pytest.approx(1.0, abs=0.05)
 
-    @patch("yfinance.download")
-    def test_empty_df_returns_empty(self, mock_dl):
-        from findata.feeds.yahoo_finance import _fetch_yfinance_batch
-        mock_dl.return_value = pd.DataFrame()
-        result = _fetch_yfinance_batch(["^NSEI"])
-        assert result == {}
+    def test_404_returns_none(self):
+        from findata.feeds.yahoo_finance import _fetch_one
+        with patch("findata.feeds.yahoo_finance._SESSION") as mock_sess:
+            mock_resp = MagicMock()
+            mock_resp.status_code = 404
+            mock_sess.get.return_value = mock_resp
+            result = _fetch_one("INVALID")
+        assert result is None
 
-    @patch("yfinance.download", side_effect=Exception("network error"))
-    def test_exception_returns_empty(self, mock_dl):
-        from findata.feeds.yahoo_finance import _fetch_yfinance_batch
-        result = _fetch_yfinance_batch(["^NSEI"])
-        assert result == {}
+    def test_zero_price_returns_none(self):
+        from findata.feeds.yahoo_finance import _fetch_one
+        with patch("findata.feeds.yahoo_finance._SESSION") as mock_sess:
+            mock_sess.get.return_value = _make_mock_response(0.0)
+            result = _fetch_one("^NSEI")
+        assert result is None
 
-    @patch("yfinance.download")
-    def test_zero_price_marked_invalid(self, mock_dl):
-        from findata.feeds.yahoo_finance import _fetch_yfinance_batch
-        mock_dl.return_value = _make_mock_download(["^NSEI"], {"^NSEI": [0.0, 0.0]})
-        result = _fetch_yfinance_batch(["^NSEI"])
-        # Either absent or marked invalid
-        if "^NSEI" in result:
-            assert result["^NSEI"]["valid"] is False
+    def test_network_exception_returns_none(self):
+        from findata.feeds.yahoo_finance import _fetch_one
+        with patch("findata.feeds.yahoo_finance._SESSION") as mock_sess:
+            mock_sess.get.side_effect = Exception("network error")
+            result = _fetch_one("^NSEI")
+        assert result is None
 
 
 class TestSnapshotStructure:
     """get_market_snapshot returns all required keys."""
 
-    @patch("findata.feeds.yahoo_finance._fetch_yfinance_batch")
-    @patch("findata.feeds.yahoo_finance._fetch_yfinance_single")
-    def test_snapshot_has_required_keys(self, mock_single, mock_batch):
-        from findata.feeds.yahoo_finance import get_market_snapshot, clear_cache, ALL_SYMBOLS
-        clear_cache()
-        # Return valid prices for all tickers
-        mock_batch.return_value = {
-            ticker: {"price": 100.0, "change": 1.0, "change_pct": 1.0,
-                     "prev_close": 99.0, "volume": 1000, "source": "yahoo_finance",
-                     "timestamp": "2026-12-09T05:00:00+00:00", "stale": False, "valid": True}
-            for ticker in ALL_SYMBOLS.values()
+    def _mock_fetch_batch(self, symbol_map):
+        return {
+            key: {"price": 100.0, "change": 1.0, "change_pct": 1.0,
+                  "prev_close": 99.0, "volume": 1000, "source": "yahoo_finance_api",
+                  "timestamp": "2026-12-09T05:00:00+00:00", "stale": False, "valid": True}
+            for key in symbol_map
         }
-        mock_single.return_value = None
-        snap = get_market_snapshot(force_refresh=True)
 
+    def test_snapshot_has_required_keys(self):
+        from findata.feeds.yahoo_finance import get_market_snapshot, clear_cache
+        clear_cache()
+        with patch("findata.feeds.yahoo_finance._fetch_batch", side_effect=self._mock_fetch_batch):
+            snap = get_market_snapshot(force_refresh=True)
         assert "indian_indices" in snap
         assert "us_indices" in snap
         assert "commodities" in snap
@@ -138,22 +145,14 @@ class TestSnapshotStructure:
         assert "sector_etfs" in snap
         assert "last_updated" in snap
         assert "data_status" in snap
-        assert snap["source"] == "yahoo_finance"
+        assert snap["source"] == "yahoo_finance_api"
         assert snap["dhan_status"] == "disabled_pending_credentials"
 
-    @patch("findata.feeds.yahoo_finance._fetch_yfinance_batch")
-    @patch("findata.feeds.yahoo_finance._fetch_yfinance_single")
-    def test_nifty_banknifty_present(self, mock_single, mock_batch):
-        from findata.feeds.yahoo_finance import get_market_snapshot, clear_cache, ALL_SYMBOLS
+    def test_nifty_banknifty_present(self):
+        from findata.feeds.yahoo_finance import get_market_snapshot, clear_cache
         clear_cache()
-        mock_batch.return_value = {
-            ticker: {"price": 100.0, "change": 1.0, "change_pct": 1.0,
-                     "prev_close": 99.0, "volume": 1000, "source": "yahoo_finance",
-                     "timestamp": "2026-12-09T05:00:00+00:00", "stale": False, "valid": True}
-            for ticker in ALL_SYMBOLS.values()
-        }
-        mock_single.return_value = None
-        snap = get_market_snapshot(force_refresh=True)
+        with patch("findata.feeds.yahoo_finance._fetch_batch", side_effect=self._mock_fetch_batch):
+            snap = get_market_snapshot(force_refresh=True)
         assert "NIFTY50" in snap["indian_indices"]
         assert "BANKNIFTY" in snap["indian_indices"]
 
@@ -174,7 +173,7 @@ class TestCache:
         import findata.feeds.yahoo_finance as yf_mod
         monkeypatch.setattr(yf_mod, "_CACHE_FILE", tmp_path / "snapshot.json")
         monkeypatch.setattr(yf_mod, "_CACHE_DIR", tmp_path)
-        data = {"data_status": "fresh", "source": "yahoo_finance", "test": 123}
+        data = {"data_status": "fresh", "source": "yahoo_finance_api", "test": 123}
         yf_mod._save_cache(data)
         loaded = yf_mod._load_cache()
         assert loaded is not None
