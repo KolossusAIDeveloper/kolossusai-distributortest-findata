@@ -1,19 +1,10 @@
 """
 Yahoo Finance Market Data Feed.
 
-Single entry point for ALL live market figures:
-  - Indian indices: Nifty 50, Bank Nifty, Sensex, India VIX, Nifty IT, Nifty Pharma, etc.
-  - US markets: S&P 500, Nasdaq, Dow Jones, VIX, US 10Y yield, DXY
-  - Commodities: Crude Oil (WTI), Gold, Silver, Copper, Aluminium
-  - Forex: USD/INR, EUR/USD, USD/JPY
-  - ADRs: INFY, WIT, HDB, IBN, RDY
-  - Sector ETFs: XLK, XLF, XLE, XLV, XLI
+Uses the Yahoo Finance chart API directly (requests + HTTP) instead of the
+yfinance library, which is rate-limited / blocked on cloud server IPs.
 
-This is the PRIMARY live data source.
-Fallback chain: Yahoo Finance → Alpha Vantage (US/forex only) → stale cache → error state.
-
-Dhan broker adapter is DISABLED until DHAN_CLIENT_ID + DHAN_ACCESS_TOKEN are set.
-NSE-BSE API adapter is used as a tertiary fallback if running locally.
+Fallback chain: Yahoo Finance chart API → Alpha Vantage (US/forex) → stale cache → error state.
 
 INTERNAL USE ONLY — Yahoo Finance ToS prohibits redistribution of raw data.
 Cache TTL: 5 minutes during market hours, 60 minutes outside.
@@ -24,11 +15,22 @@ import os
 import json
 import logging
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import requests
+
 logger = logging.getLogger(__name__)
+
+_SESSION = requests.Session()
+_SESSION.headers.update({
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "application/json",
+    "Accept-Language": "en-US,en;q=0.9",
+})
 
 # ── Symbol maps ───────────────────────────────────────────────────────────────
 
@@ -65,9 +67,9 @@ COMMODITIES: Dict[str, str] = {
 }
 
 FOREX: Dict[str, str] = {
-    "USDINR":  "USDINR=X",
+    "USDINR":  "INR=X",
     "EURUSD":  "EURUSD=X",
-    "USDJPY":  "USDJPY=X",
+    "USDJPY":  "JPY=X",
     "GBPUSD":  "GBPUSD=X",
 }
 
@@ -108,7 +110,6 @@ _memory_cache_ts: float = 0.0
 
 
 def _cache_ttl() -> int:
-    """Return shorter TTL during IST market hours (09:15–15:30)."""
     now_utc = datetime.now(timezone.utc)
     ist_hour = (now_utc.hour + 5) % 24 + (1 if now_utc.minute >= 30 else 0)
     if 9 <= ist_hour <= 15:
@@ -117,7 +118,6 @@ def _cache_ttl() -> int:
 
 
 def _load_cache() -> Optional[Dict[str, Any]]:
-    """Load from disk cache if not expired."""
     try:
         if _CACHE_FILE.exists():
             data = json.loads(_CACHE_FILE.read_text())
@@ -133,114 +133,91 @@ def _save_cache(data: Dict[str, Any]) -> None:
     try:
         _CACHE_DIR.mkdir(parents=True, exist_ok=True)
         data["_fetched_at"] = time.time()
-        _CACHE_FILE.write_text(json.dumps(data, default=str))
+        tmp = _CACHE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, default=str))
+        tmp.replace(_CACHE_FILE)
     except Exception as exc:
         logger.warning("Cache write failed: %s", exc)
 
 
-# ── Core fetch ────────────────────────────────────────────────────────────────
+# ── Core fetch — direct Yahoo Finance chart API ───────────────────────────────
 
-def _fetch_yfinance_batch(tickers: List[str]) -> Dict[str, Dict[str, Any]]:
-    """
-    Fetch a batch of tickers from Yahoo Finance.
-    Returns dict of ticker → {price, change, change_pct, prev_close, volume, timestamp}.
-    """
-    try:
-        import yfinance as yf
-        raw = yf.download(
-            tickers=tickers,
-            period="2d",
-            interval="1d",
-            auto_adjust=True,
-            progress=False,
-            threads=True,
-        )
-        results: Dict[str, Dict[str, Any]] = {}
-        now_str = datetime.now(timezone.utc).isoformat()
-
-        if raw.empty:
-            return results
-
-        # yfinance returns MultiIndex columns when multiple tickers
-        import pandas as pd
-        for ticker in tickers:
-            try:
-                if len(tickers) == 1:
-                    df = raw
-                else:
-                    # MultiIndex: (Price, Ticker)
-                    df = raw.xs(ticker, axis=1, level=1) if isinstance(raw.columns, pd.MultiIndex) else raw
-
-                if df.empty or len(df) < 1:
-                    continue
-
-                latest = df.iloc[-1]
-                prev = df.iloc[-2] if len(df) >= 2 else df.iloc[-1]
-
-                close = float(latest.get("Close", latest.get("close", 0)) or 0)
-                prev_close = float(prev.get("Close", prev.get("close", close)) or close)
-                change = round(close - prev_close, 4)
-                change_pct = round((change / prev_close * 100) if prev_close else 0, 2)
-                volume = int(latest.get("Volume", latest.get("volume", 0)) or 0)
-
-                results[ticker] = {
-                    "price": close,
-                    "change": change,
-                    "change_pct": change_pct,
-                    "prev_close": prev_close,
-                    "volume": volume,
-                    "timestamp": now_str,
-                    "source": "yahoo_finance",
-                    "stale": False,
-                    "valid": close > 0,
-                }
-            except Exception as exc:
-                logger.debug("Ticker %s parse error: %s", ticker, exc)
-
-        return results
-    except ImportError:
-        logger.error("yfinance not installed — pip install yfinance")
-        return {}
-    except Exception as exc:
-        logger.error("yfinance batch fetch failed: %s", exc)
-        return {}
+_YF_BASE = "https://query1.finance.yahoo.com/v8/finance/chart/"
+_YF_BASE2 = "https://query2.finance.yahoo.com/v8/finance/chart/"
 
 
-def _fetch_yfinance_single(ticker: str) -> Optional[Dict[str, Any]]:
-    """Fetch a single ticker with fast_info fallback."""
-    try:
-        import yfinance as yf
-        t = yf.Ticker(ticker)
-        info = t.fast_info
-        price = getattr(info, "last_price", None) or getattr(info, "regularMarketPrice", None)
-        prev_close = getattr(info, "previous_close", None) or getattr(info, "regularMarketPreviousClose", None)
-        if price and price > 0:
-            change = round(price - (prev_close or price), 4)
+def _fetch_one(ticker: str) -> Optional[Dict[str, Any]]:
+    """Fetch a single ticker via the Yahoo Finance chart API."""
+    encoded = urllib.parse.quote(ticker, safe="")
+    now_str = datetime.now(timezone.utc).isoformat()
+    for base in (_YF_BASE, _YF_BASE2):
+        try:
+            url = f"{base}{encoded}?interval=1d&range=5d"
+            r = _SESSION.get(url, timeout=10)
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            result = (data.get("chart", {}).get("result") or [None])[0]
+            if not result:
+                continue
+            meta = result.get("meta", {})
+            price = (
+                meta.get("regularMarketPrice")
+                or meta.get("currentPrice")
+                or meta.get("previousClose")
+            )
+            prev_close = meta.get("chartPreviousClose") or meta.get("previousClose") or price
+            if not price or float(price) <= 0:
+                continue
+            price = float(price)
+            prev_close = float(prev_close or price)
+            change = round(price - prev_close, 4)
             change_pct = round((change / prev_close * 100) if prev_close else 0, 2)
+            # Try to get change_pct directly from meta if available
+            meta_chg_pct = meta.get("regularMarketChangePercent")
+            if meta_chg_pct is not None:
+                change_pct = round(float(meta_chg_pct), 2)
+                change = round(price - prev_close, 4)
+            volume = int(meta.get("regularMarketVolume") or 0)
             return {
-                "price": float(price),
+                "price": price,
                 "change": change,
                 "change_pct": change_pct,
-                "prev_close": float(prev_close or price),
-                "volume": int(getattr(info, "three_month_average_volume", 0) or 0),
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "source": "yahoo_finance",
+                "prev_close": prev_close,
+                "volume": volume,
+                "timestamp": now_str,
+                "source": "yahoo_finance_api",
                 "stale": False,
                 "valid": True,
             }
-    except Exception as exc:
-        logger.debug("Single fetch %s failed: %s", ticker, exc)
+        except Exception as exc:
+            logger.debug("fetch_one %s via %s: %s", ticker, base, exc)
     return None
+
+
+def _fetch_batch(symbol_map: Dict[str, str]) -> Dict[str, Dict[str, Any]]:
+    """Fetch all tickers in a symbol map, one at a time with short delay."""
+    results: Dict[str, Dict[str, Any]] = {}
+    tickers = list(symbol_map.values())
+    keys = list(symbol_map.keys())
+    for key, ticker in zip(keys, tickers):
+        data = _fetch_one(ticker)
+        if data:
+            results[key] = data
+        else:
+            results[key] = {
+                "price": None, "change": None, "change_pct": None,
+                "prev_close": None, "volume": 0,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "source": "unavailable", "stale": True, "valid": False,
+            }
+        time.sleep(0.05)   # 50 ms between calls — polite rate
+    return results
 
 
 # ── Alpha Vantage gap-fill ────────────────────────────────────────────────────
 
 def _av_gap_fill(missing_keys: List[str], key_to_ticker: Dict[str, str]) -> Dict[str, Dict[str, Any]]:
-    """
-    Use Alpha Vantage to fill specific symbols yfinance missed.
-    Only US indices, forex, and ADRs are on the AV free tier.
-    Requires ALPHA_VANTAGE_KEY env var.
-    """
     av_key = os.environ.get("ALPHA_VANTAGE_KEY", "")
     if not av_key or not missing_keys:
         return {}
@@ -253,9 +230,8 @@ def _av_gap_fill(missing_keys: List[str], key_to_ticker: Dict[str, str]) -> Dict
             if not ticker:
                 continue
             try:
-                # Try as equity first, then forex
-                if "=" in ticker:
-                    quote = av.get_forex_rate(ticker.replace("=X", "").replace("USDINR", "INR"))
+                if "=X" in ticker or "=F" in ticker:
+                    quote = av.get_forex_rate(ticker.replace("=X", "").replace("INR", "INR"))
                 else:
                     quote = av.get_quote(ticker)
                 if quote and quote.get("price", 0) > 0:
@@ -271,20 +247,14 @@ def _av_gap_fill(missing_keys: List[str], key_to_ticker: Dict[str, str]) -> Dict
 
 def get_market_snapshot(force_refresh: bool = False) -> Dict[str, Any]:
     """
-    Return a full market snapshot with all categories.
-    Served from memory cache → disk cache → live Yahoo Finance fetch.
-
-    Returns dict with keys:
-      indian_indices, us_indices, commodities, forex, adrs, sector_etfs,
-      last_updated, data_status, source
+    Return a full market snapshot.
+    Chain: memory cache → disk cache → live Yahoo Finance chart API → AV gap-fill.
     """
     global _memory_cache, _memory_cache_ts
 
-    # 1. Memory cache
     if not force_refresh and _memory_cache and (time.time() - _memory_cache_ts) < _cache_ttl():
         return {**_memory_cache, "data_status": "fresh", "from_cache": "memory"}
 
-    # 2. Disk cache
     if not force_refresh:
         cached = _load_cache()
         if cached:
@@ -295,67 +265,57 @@ def get_market_snapshot(force_refresh: bool = False) -> Dict[str, Any]:
             _memory_cache_ts = time.time()
             return cached
 
-    # 3. Live fetch from Yahoo Finance
-    logger.info("Fetching live market data from Yahoo Finance...")
-    all_tickers = list(ALL_SYMBOLS.values())
-    raw = _fetch_yfinance_batch(all_tickers)
+    logger.info("Fetching live market data via Yahoo Finance chart API...")
 
-    # 4. Gap-fill with Alpha Vantage for any missing symbols
-    ticker_to_key = {v: k for k, v in ALL_SYMBOLS.items()}
-    missing_keys = [k for k, v in ALL_SYMBOLS.items() if v not in raw or not raw[v].get("valid")]
-    if missing_keys:
-        av_results = _av_gap_fill(missing_keys, ALL_SYMBOLS)
-        for key, data in av_results.items():
-            ticker = ALL_SYMBOLS[key]
-            raw[ticker] = data
+    indian   = _fetch_batch(INDIAN_INDICES)
+    us       = _fetch_batch(US_INDICES)
+    commod   = _fetch_batch(COMMODITIES)
+    forex    = _fetch_batch(FOREX)
+    adrs     = _fetch_batch(ADRS)
+    etfs     = _fetch_batch(SECTOR_ETFS)
 
-    def _extract(symbol_map: Dict[str, str]) -> Dict[str, Dict[str, Any]]:
-        out = {}
-        for key, ticker in symbol_map.items():
-            if ticker in raw and raw[ticker].get("valid"):
-                out[key] = raw[ticker]
-            else:
-                # Try single fetch as last resort
-                single = _fetch_yfinance_single(ticker)
-                if single:
-                    out[key] = single
-                else:
-                    out[key] = {
-                        "price": None, "change": None, "change_pct": None,
-                        "prev_close": None, "volume": 0,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                        "source": "unavailable", "stale": True, "valid": False,
-                    }
-        return out
+    # AV gap-fill for any invalid symbols
+    all_results = {**indian, **us, **commod, **forex, **adrs, **etfs}
+    missing = [k for k, v in all_results.items() if not v.get("valid")]
+    if missing:
+        av_fill = _av_gap_fill(missing, ALL_SYMBOLS)
+        for key, data in av_fill.items():
+            if key in indian:   indian[key] = data
+            elif key in us:     us[key] = data
+            elif key in commod: commod[key] = data
+            elif key in forex:  forex[key] = data
+            elif key in adrs:   adrs[key] = data
+            elif key in etfs:   etfs[key] = data
 
+    valid_count = sum(1 for v in all_results.values() if v.get("valid"))
     snapshot = {
-        "indian_indices": _extract(INDIAN_INDICES),
-        "us_indices":     _extract(US_INDICES),
-        "commodities":    _extract(COMMODITIES),
-        "forex":          _extract(FOREX),
-        "adrs":           _extract(ADRS),
-        "sector_etfs":    _extract(SECTOR_ETFS),
+        "indian_indices": indian,
+        "us_indices":     us,
+        "commodities":    commod,
+        "forex":          forex,
+        "adrs":           adrs,
+        "sector_etfs":    etfs,
         "last_updated":   datetime.now(timezone.utc).isoformat(),
-        "data_status":    "fresh",
-        "source":         "yahoo_finance",
+        "data_status":    "fresh" if valid_count > len(ALL_SYMBOLS) // 2 else "stale",
+        "source":         "yahoo_finance_api",
         "from_cache":     "live",
+        "valid_symbols":  valid_count,
+        "total_symbols":  len(ALL_SYMBOLS),
         "dhan_status":    "disabled_pending_credentials",
     }
 
     _save_cache(snapshot)
     _memory_cache = snapshot
     _memory_cache_ts = time.time()
-    logger.info("Market snapshot fetched: %d symbols", len(raw))
+    logger.info("Market snapshot fetched: %d/%d symbols valid", valid_count, len(ALL_SYMBOLS))
     return snapshot
 
 
 def get_indian_indices() -> Dict[str, Dict[str, Any]]:
-    """Convenience: return only Indian index data."""
     return get_market_snapshot().get("indian_indices", {})
 
 
 def get_nifty_banknifty() -> Tuple[Optional[float], Optional[float]]:
-    """Return (Nifty50 price, BankNifty price) — fast path used by home snapshot."""
     indices = get_indian_indices()
     nifty = indices.get("NIFTY50", {}).get("price")
     banknifty = indices.get("BANKNIFTY", {}).get("price")
@@ -363,12 +323,10 @@ def get_nifty_banknifty() -> Tuple[Optional[float], Optional[float]]:
 
 
 def get_vix() -> Optional[float]:
-    """Return India VIX."""
     return get_indian_indices().get("INDIA_VIX", {}).get("price")
 
 
 def clear_cache() -> None:
-    """Force-clear both memory and disk cache."""
     global _memory_cache, _memory_cache_ts
     _memory_cache = {}
     _memory_cache_ts = 0.0
