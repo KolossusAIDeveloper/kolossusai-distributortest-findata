@@ -389,6 +389,17 @@ def refresh_feeds():
 
 @app.get("/api/home/snapshot", response_model=HomeSnapshot)
 def home_snapshot():
+    # Hybrid layer: gap-fill stale index prices with live yfinance fetch
+    try:
+        from findata.data.hybrid_fetcher import HybridDataFetcher, _is_stale, _read_feed_cache as _hfc
+        _hf = HybridDataFetcher()
+        _hybrid_snap = _hf.get_home_snapshot()
+        _hybrid_live = _hybrid_snap.get("hybrid_live_fetch", False)
+    except Exception as _hf_exc:
+        logger.debug("HybridFetcher unavailable: %s", _hf_exc)
+        _hybrid_snap = {}
+        _hybrid_live = False
+
     today = date.today()
     state = _load_state(today)
 
@@ -405,10 +416,20 @@ def home_snapshot():
     )
     last_updated = (last_dt or _utcnow()).isoformat()
     data_status = _data_status(last_dt)
+    # If hybrid fetcher did a live fetch, upgrade data_status to fresh
+    if _hybrid_live:
+        data_status = "fresh"
+        last_updated = _hybrid_snap.get("last_updated", last_updated)
+
+    # Hybrid live index prices override stale cache values
+    _h_nifty    = _hybrid_snap.get("nifty", {})
+    _h_bnifty   = _hybrid_snap.get("bank_nifty", {})
+    _h_vix      = _hybrid_snap.get("india_vix", {})
 
     # ── market indices ───────────────────────────────────────────────────────
     # Try live feed cache first, then fall back to state file
     nifty_data = (
+        (_h_nifty if _hybrid_live and _h_nifty.get("price") else None) or
         asia_cache.get("NIFTY") or
         state.get("nifty") or
         {"close": 0.0, "change_pct": 0.0}
@@ -717,6 +738,61 @@ def market_snapshot():
         last_updated=last_updated,
         data_status=data_status,
     )
+
+
+# ---------------------------------------------------------------------------
+# Hybrid data layer — force-refresh endpoint
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/feeds/refresh")
+def force_refresh_feeds():
+    """
+    Force an immediate live re-fetch of all market-data fields,
+    bypassing the in-memory live cache.  Locked tip levels are
+    never re-computed here.
+    """
+    try:
+        from findata.data.hybrid_fetcher import HybridDataFetcher
+        fetcher = HybridDataFetcher()
+        result = fetcher.force_refresh()
+        return {"success": True, **result}
+    except Exception as exc:
+        logger.warning("Force refresh failed: %s", exc)
+        return JSONResponse(
+            status_code=500,
+            content={"success": False, "error": str(exc)},
+        )
+
+
+@app.get("/api/feeds/freshness")
+def feeds_freshness():
+    """
+    Return freshness status of every cached data source so the UI
+    can show a per-feed staleness indicator.
+    """
+    from findata.data.hybrid_fetcher import (
+        _read_state_file, _read_feed_cache, _data_status, _now_utc,
+        STALE_THRESHOLD_SECONDS,
+    )
+    today = _now_utc().strftime("%Y-%m-%d")
+    state     = _read_state_file(today) or {}
+    us_feed   = _read_feed_cache("us_markets") or {}
+    asia_feed = _read_feed_cache("asia_markets") or {}
+
+    def _entry(ts: str | None, label: str) -> dict:
+        return {"label": label, "last_updated": ts, "status": _data_status(ts)}
+
+    return {
+        "trade_date": today,
+        "checked_at": _now_utc().isoformat(),
+        "stale_threshold_seconds": STALE_THRESHOLD_SECONDS,
+        "feeds": [
+            _entry(state.get("last_updated") or state.get("updated_at"), "pipeline_state"),
+            _entry(us_feed.get("fetched_at"),   "us_markets_cache"),
+            _entry(asia_feed.get("fetched_at"), "asia_markets_cache"),
+        ],
+    }
 
 
 # ---------------------------------------------------------------------------
