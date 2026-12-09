@@ -19,9 +19,30 @@ RUN if [ -f /app/nse_bse_service/package.json ]; then \
 # nginx config — port 80 front door:
 #   /api/  → FastAPI on 8000
 #   /      → Streamlit on 8501 (with WebSocket upgrade for _stcore/stream)
+#   502 fallback → friendly "Starting up" page instead of raw Bad Gateway
+RUN mkdir -p /usr/share/nginx/html && \
+    cat > /usr/share/nginx/html/502.html << 'HTML'
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta http-equiv="refresh" content="10">
+<title>FinData — Starting up</title>
+<style>body{font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#0e1117;color:#fafafa;}
+.box{text-align:center;}.spinner{width:40px;height:40px;border:4px solid #333;border-top:4px solid #4CAF50;border-radius:50%;animation:spin 1s linear infinite;margin:0 auto 20px;}
+@keyframes spin{to{transform:rotate(360deg);}}</style></head>
+<body><div class="box"><div class="spinner"></div>
+<h2>FinData is starting up…</h2>
+<p style="color:#aaa">This page will refresh automatically in 10 seconds.</p></div></body></html>
+HTML
+
 RUN cat > /etc/nginx/sites-available/default << 'NGINX'
 server {
     listen 80;
+
+    # Serve friendly 502 page while Streamlit is warming up
+    error_page 502 503 504 /502.html;
+    location = /502.html {
+        root /usr/share/nginx/html;
+        internal;
+    }
 
     # FastAPI REST API
     location /api/ {
@@ -30,6 +51,7 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_read_timeout 60s;
+        proxy_connect_timeout 10s;
     }
 
     # Streamlit (WebSocket + HTTP)
@@ -40,6 +62,7 @@ server {
         proxy_set_header Connection "upgrade";
         proxy_set_header Host $host;
         proxy_read_timeout 86400s;
+        proxy_connect_timeout 10s;
     }
 
     location / {
@@ -49,14 +72,16 @@ server {
         proxy_set_header Connection "upgrade";
         proxy_set_header Host $host;
         proxy_read_timeout 86400s;
+        proxy_connect_timeout 10s;
     }
 }
 NGINX
 
 EXPOSE 80
 
-# Health check on the nginx front door (port 80), not Streamlit's internal port
-HEALTHCHECK --interval=20s --timeout=10s --start-period=180s --retries=6 \
-    CMD curl -sf http://localhost:80/ -o /dev/null || exit 1
+# Health check — long start-period so Streamlit has time to load all 16 pages
+HEALTHCHECK --interval=30s --timeout=15s --start-period=300s --retries=10 \
+    CMD curl -sf http://localhost:80/_stcore/health -o /dev/null || \
+        curl -sf http://localhost:80/ -o /dev/null || exit 1
 
 CMD ["/bin/sh", "docker_start.sh"]
