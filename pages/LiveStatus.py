@@ -4,6 +4,12 @@ Shows: live tip status state machine, feed guard, analyst alert queue,
 push notification stubs, and audit trail.
 """
 
+import sys, os
+_app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _app_root not in sys.path:
+    sys.path.insert(0, _app_root)
+
+
 import json
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo

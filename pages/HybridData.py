@@ -7,6 +7,12 @@ and a Force Live Refresh button.
 
 from __future__ import annotations
 
+import sys, os
+_app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _app_root not in sys.path:
+    sys.path.insert(0, _app_root)
+
+
 import json
 import time
 from datetime import datetime, timezone

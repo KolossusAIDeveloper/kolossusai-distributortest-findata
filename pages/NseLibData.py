@@ -3,6 +3,12 @@ NSE Live Data via nselib — dynamic symbol lookup
 Price/volume history + live option chain, all symbols user-selectable.
 Paper / Internal mode. Not investment advice.
 """
+
+import sys, os
+_app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _app_root not in sys.path:
+    sys.path.insert(0, _app_root)
+
 import datetime
 import streamlit as st
 

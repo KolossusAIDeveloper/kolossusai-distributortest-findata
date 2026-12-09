@@ -5,6 +5,12 @@ No credentials required — uses yfinance (free, public data).
 
 Dhan broker adapter: disabled until DHAN_CLIENT_ID + DHAN_ACCESS_TOKEN are configured.
 """
+
+import sys, os
+_app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _app_root not in sys.path:
+    sys.path.insert(0, _app_root)
+
 import time
 import streamlit as st
 from datetime import datetime, timezone

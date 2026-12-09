@@ -3,6 +3,12 @@ Phase 3 — News & Global Signals
 Deterministic event tagger + LLM summarizer + US/Global sector mapper.
 """
 
+import sys, os
+_app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _app_root not in sys.path:
+    sys.path.insert(0, _app_root)
+
+
 import streamlit as st
 from datetime import date, timedelta
 

@@ -4,6 +4,9 @@
 
 set -m
 
+# Ensure the app root is always on PYTHONPATH so every page can import findata.*
+export PYTHONPATH="/app:${PYTHONPATH}"
+
 # 1. Start the nse-bse-api Node.js sidecar (best-effort)
 NSE_BSE_PORT="${NSE_BSE_SERVICE_PORT:-3100}"
 if [ -f /app/nse_bse_service/index.js ]; then

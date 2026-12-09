@@ -6,6 +6,12 @@ Fully lazy — no module-level code that can raise or call st.stop().
 Gracefully shows the fallback chain and setup instructions even when the
 Node service is offline or the adapter fails to load.
 """
+
+import sys, os
+_app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _app_root not in sys.path:
+    sys.path.insert(0, _app_root)
+
 import os
 import streamlit as st
 

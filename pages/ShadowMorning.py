@@ -12,6 +12,12 @@ Banner: Paper / Internal mode on every view.
 """
 from __future__ import annotations
 
+import sys, os
+_app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _app_root not in sys.path:
+    sys.path.insert(0, _app_root)
+
+
 import json
 import csv
 from datetime import date, datetime
