@@ -36,8 +36,14 @@ tab_us, tab_forex, tab_single, tab_info = st.tabs(
     ["🇺🇸 US Quotes", "💱 Forex", "🔎 Single Symbol", "ℹ️ Limitations"]
 )
 
-cache_dir = Path("data/cache")
-cache_dir.mkdir(parents=True, exist_ok=True)
+import tempfile
+# Use /tmp for cache — works on any cloud server regardless of working directory
+cache_dir = Path(tempfile.gettempdir()) / "findata_av_cache"
+try:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+except OSError:
+    cache_dir = Path("/tmp/findata_av_cache")
+    cache_dir.mkdir(parents=True, exist_ok=True)
 
 try:
     from findata.feeds.alpha_vantage import AlphaVantageAdapter, AV_US_SYMBOLS, AV_FOREX_SYMBOLS, AV_LIMITATIONS
@@ -48,6 +54,8 @@ try:
 except Exception as _av_err:
     ADAPTER_OK = False
     st.error(f"⚠️ AlphaVantage adapter failed to load: {_av_err}")
+    # Still show the page structure — don't stop entirely
+    st.info("The Alpha Vantage adapter could not initialise. Check that the `requests` package is installed.")
     st.stop()
 
 # ── US Quotes tab ─────────────────────────────────────────────────────────────
@@ -90,7 +98,10 @@ with tab_us:
         st.info("Click ▶ Fetch US Quotes to pull live data from Alpha Vantage.")
         st.caption("Note: each symbol call takes ~12.5 s due to free-tier rate limit (5 req/min).")
 
-    remaining = av.daily_requests_remaining()
+    try:
+        remaining = av.daily_requests_remaining()
+    except Exception:
+        remaining = 25
     st.metric("Requests remaining today", remaining, help="Free tier cap: 25/day")
 
 # ── Forex tab ─────────────────────────────────────────────────────────────────
@@ -174,7 +185,8 @@ with tab_info:
 
 **ToS reminder:** Alpha Vantage data is for internal/personal use only. Never redistribute raw data.
 """)
-    st.info(
-        f"Daily requests used today: {25 - av.daily_requests_remaining()} / 25  "
-        f"({av.daily_requests_remaining()} remaining)"
-    )
+    try:
+        _rem = av.daily_requests_remaining()
+    except Exception:
+        _rem = 25
+    st.info(f"Daily requests used today: {25 - _rem} / 25  ({_rem} remaining)")
