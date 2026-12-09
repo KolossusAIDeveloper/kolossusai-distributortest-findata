@@ -1,5 +1,6 @@
 #!/bin/sh
 # docker_start.sh — start FastAPI background + Streamlit foreground on 8501
+# NO nginx — Streamlit is exposed directly on port 8501
 
 set -m
 
@@ -17,7 +18,7 @@ if [ -f /app/nse_bse_service/index.js ]; then
     cd /app
 fi
 
-# 2. Start FastAPI on port 8000 (background, best-effort)
+# 2. Start FastAPI on port 8000 (background, best-effort, internal only)
 echo "[start] Starting FastAPI on port 8000..."
 uvicorn findata.api.app:app \
     --host 127.0.0.1 \
@@ -25,8 +26,8 @@ uvicorn findata.api.app:app \
     --workers 1 \
     --log-level info &
 
-# Wait up to 20s for FastAPI
-for i in $(seq 1 20); do
+# Wait up to 15s for FastAPI
+for i in $(seq 1 15); do
     if curl -sf "http://127.0.0.1:8000/api/health" > /dev/null 2>&1; then
         echo "[start] FastAPI healthy after ${i}s"
         break
@@ -34,7 +35,7 @@ for i in $(seq 1 20); do
     sleep 1
 done
 
-# 3. Start Streamlit FOREGROUND on port 8501 — this is the main process
+# 3. Start Streamlit FOREGROUND on port 8501 — this is PID 1 / the main process
 echo "[start] Starting Streamlit on port 8501 (foreground)..."
 exec streamlit run /app/app.py \
     --server.port=8501 \
