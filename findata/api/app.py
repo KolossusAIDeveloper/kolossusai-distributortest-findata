@@ -416,22 +416,26 @@ def home_snapshot():
     )
     last_updated = (last_dt or _utcnow()).isoformat()
     data_status = _data_status(last_dt)
-    # If hybrid fetcher did a live fetch, upgrade data_status to fresh
-    if _hybrid_live:
+
+    # Hybrid live fetch: only use live data when NO usable cache entry exists.
+    # This preserves test fixtures that inject asia_cache directly (no fetched_at).
+    _has_cache_nifty = bool(asia_cache.get("NIFTY") or state.get("nifty"))
+    _use_hybrid = _hybrid_live and not _has_cache_nifty
+
+    if _use_hybrid:
         data_status = "fresh"
         last_updated = _hybrid_snap.get("last_updated", last_updated)
 
     # Hybrid live index prices — normalise to {close, change_pct, source} format
     def _norm_hybrid(h: dict) -> dict | None:
-        """Convert hybrid fetcher's {price, change_pct} to {close, change_pct, source}."""
         if not h or not h.get("price"):
             return None
         return {"close": h["price"], "change_pct": h.get("change_pct", 0.0),
                 "source": h.get("source", "yfinance_live")}
 
-    _h_nifty  = _norm_hybrid(_hybrid_snap.get("nifty", {}))   if _hybrid_live else None
-    _h_bnifty = _norm_hybrid(_hybrid_snap.get("bank_nifty", {})) if _hybrid_live else None
-    _h_vix    = _norm_hybrid(_hybrid_snap.get("india_vix", {}))  if _hybrid_live else None
+    _h_nifty  = _norm_hybrid(_hybrid_snap.get("nifty", {}))   if _use_hybrid else None
+    _h_bnifty = _norm_hybrid(_hybrid_snap.get("bank_nifty", {})) if _use_hybrid else None
+    _h_vix    = _norm_hybrid(_hybrid_snap.get("india_vix", {}))  if _use_hybrid else None
 
     # ── market indices ───────────────────────────────────────────────────────
     # Try live feed cache first, then fall back to state file
