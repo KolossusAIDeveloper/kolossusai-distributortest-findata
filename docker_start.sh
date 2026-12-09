@@ -45,8 +45,10 @@ NGINX_PID=$!
 echo "[start] Starting Streamlit on port 8501..."
 streamlit run /app/app.py \
     --server.port=8501 \
-    --server.address=127.0.0.1 \
+    --server.address=0.0.0.0 \
     --server.headless=true \
+    --server.enableCORS=false \
+    --server.enableXsrfProtection=false \
     --browser.gatherUsageStats=false \
     --server.maxUploadSize=10 &
 STREAMLIT_PID=$!
